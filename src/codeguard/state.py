@@ -67,6 +67,30 @@ def add_int(left: int | None, right: int | None) -> int:
     return int(left or 0) + int(right or 0)
 
 
+def merge_orchestration_records(left: list[dict] | None, right: list[dict] | None) -> list[dict]:
+    """按 round_no 幂等合并编排记录：先写调度原因/目标，后写被调用 Agent 返回结果。"""
+    by_round: dict[int, dict] = {}
+    for item in (left or []) + (right or []):
+        if not isinstance(item, dict):
+            continue
+        rno = int(item.get("round_no") or 0)
+        if rno <= 0:
+            continue
+        prev = dict(by_round.get(rno) or {})
+        merged = {**prev}
+        for key, val in item.items():
+            if val is None:
+                continue
+            if isinstance(val, str) and not val and key in prev and prev[key]:
+                continue
+            if isinstance(val, (list, dict)) and not val and key in prev and prev[key]:
+                continue
+            merged[key] = val
+        by_round[rno] = merged
+    ordered = [by_round[k] for k in sorted(by_round)]
+    return ordered[-MAX_LOG_ITEMS:]
+
+
 class ReviewState(TypedDict, total=False):
     # 身份 / profile
     job_id: str
@@ -153,6 +177,19 @@ class ReviewState(TypedDict, total=False):
     fix_pushed: bool
     fix_remote_sha: str
     fix_history: Annotated[list[dict], append_bounded]
+
+    # 中央编排 Agent & 周期性 QA 编排审计
+    orchestration_round: int
+    orchestration_records: Annotated[list[dict], merge_orchestration_records]
+    orchestrator_decision: Optional[dict]
+    orchestrator_selected_reviewers: list[str]
+    orchestrator_dispatch_mode: str
+    last_agent_result: Optional[dict]
+    last_qa_audited_round: int
+    qa_audit_count: int
+    qa_revision_count: int
+    orchestration_qa_feedback: Optional[dict]
+    orchestration_escalated: bool
 
     # PR 提交总结 / 合并 / 分级人工审批 / 向量记忆落库
     review_summary: Optional[dict]
@@ -264,6 +301,17 @@ def initial_state(pr: PullRequestContext | dict, job_id: str, **overrides) -> Re
         "fix_pushed": False,
         "fix_remote_sha": "",
         "fix_history": [],
+        "orchestration_round": 0,
+        "orchestration_records": [],
+        "orchestrator_decision": None,
+        "orchestrator_selected_reviewers": [],
+        "orchestrator_dispatch_mode": "",
+        "last_agent_result": None,
+        "last_qa_audited_round": 0,
+        "qa_audit_count": 0,
+        "qa_revision_count": 0,
+        "orchestration_qa_feedback": None,
+        "orchestration_escalated": False,
         "review_summary": None,
         "submitted_pr_number": None,
         "memory_records_written": [],
@@ -298,5 +346,5 @@ def initial_state(pr: PullRequestContext | dict, job_id: str, **overrides) -> Re
 __all__ = [
     "ReviewState", "CodeGuardState", "initial_state",
     "append_bounded", "merge_findings", "merge_files",
-    "merge_dict_by_key", "add_int",
+    "merge_dict_by_key", "add_int", "merge_orchestration_records",
 ]

@@ -252,10 +252,10 @@ def test_qa_revise_and_verify_syntax_failure_loop_before_submit(tmp_path: Path):
     provider = _DelegatingProvider(
         v2_provider_map(
             pr_brief=PR_BRIEF_MEDIUM_JSON,
-            rounds=2,
+            rounds=3,
             overrides={
-                "review_logic": [issue_r1, REVIEW_PASS_JSON],
-                "qa_checker": [qa_revise, QA_PASS_JSON, QA_PASS_JSON],
+                "review_logic": [issue_r1, issue_r1, REVIEW_PASS_JSON],
+                "qa_checker": [QA_PASS_JSON, QA_PASS_JSON],
             },
         ),
         {"coder": coder_llm},
@@ -290,7 +290,7 @@ def test_qa_revise_and_verify_syntax_failure_loop_before_submit(tmp_path: Path):
     values = snap["values"]
     assert snap["done"], values.get("error")
     assert values["fix_round"] == 3
-    assert values["review_round"] == 2
+    assert values["review_round"] == 3
     assert len(github.pushed) == 1
     assert "return 0.0" in github.pushed[0]["files"]["calc.py"]
     assert values["outcome"] == "MERGED"

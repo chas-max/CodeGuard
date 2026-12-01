@@ -116,3 +116,21 @@ test("reviewer outputs omit rule references until synthesis validates them", asy
   assert.match(html, /待综合发现/u);
   assert.doesNotMatch(html, /未验证条款/u);
 });
+
+test("QA results keep the earlier root cause visible after a later audit passes", async () => {
+  const { NodeResult } = await server.ssrLoadModule("/src/components/NodeResult.tsx");
+  const finalAudit = { verdict: "pass", finish_decision: { action: "finish" }, audited_rounds: [6] };
+  const html = renderToStaticMarkup(createElement(NodeResult, {
+    node: "qa_checker",
+    values: {
+      qa_report: finalAudit,
+      qa_history: [
+        { round: 5, root_cause: { round_no: 2, description: "遗漏测试审查", evidence: "第 2 轮仅选择逻辑审查" } },
+        { round: 6, ...finalAudit },
+      ],
+    },
+  }));
+
+  assert.match(html, /结案决定与新增轮次/u);
+  assert.match(html, /历史溯源.*?第 2 轮.*?遗漏测试审查.*?第 2 轮仅选择逻辑审查/u);
+});

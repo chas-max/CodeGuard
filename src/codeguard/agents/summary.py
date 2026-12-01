@@ -14,7 +14,7 @@ from ..models import (
     max_importance,
     normalize_importance,
 )
-from ..prompts.summary import summary_prompt
+from ..prompts.summary import summary_messages
 from .base import _resolve_llm, call_json
 
 
@@ -123,7 +123,7 @@ def generate_review_summary(
             [],
         )
 
-    prompt = summary_prompt(
+    messages = summary_messages(
         pr_brief=pr_brief,
         findings=findings,
         fix_history=fix_history,
@@ -134,7 +134,7 @@ def generate_review_summary(
         escalation_reason=escalation_reason,
     )
     try:
-        payload, costs = call_json(ctx, "summary", prompt, _SummaryPayload, temperature=0.1, tier=tier)
+        payload, costs = call_json(ctx, "summary", messages, _SummaryPayload, temperature=0.1, tier=tier)
         summary = ReviewSummary(
             headline=payload.headline.strip() or f"[{merged_level.upper()}] PR 审查更新",
             inherited_level=inherited_level,

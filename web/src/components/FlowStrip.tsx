@@ -2,6 +2,7 @@ import type { TraceStep } from "../types";
 
 const CHAIN = [
   { node: "prepare_context", label: "前置准备" },
+  { node: "orchestrator", label: "编排调度" },
   { node: "pr_reader", label: "PR理解" },
   { node: "dispatch_reviewers", label: "4路并行审" },
   { node: "synthesize_findings", label: "规则综合" },

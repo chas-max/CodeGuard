@@ -89,6 +89,7 @@ function Logs({ text }: { text: string }) {
 }
 
 const NODE_ROLE_PREFIX: Record<string, string[]> = {
+  orchestrator: ["orchestrator"],
   pr_reader: ["pr_reader"],
   dispatch_reviewers: ["review_logic", "review_security", "review_architecture", "review_tests"],
   review_logic: ["review_logic"],
@@ -288,18 +289,36 @@ export function NodeResult({ node, values }: { node: string; values: ReviewValue
   if (node === "qa_checker") {
     const report = values.qa_report || {};
     const tone = report.verdict === "pass" ? "ok" : report.verdict === "revise" ? "warn" : "danger";
+    const redirects = asArray(report.redirect_instructions);
+    const rounds = asArray(report.audited_rounds);
+    const pastTraces = asArray(values.qa_history).filter((audit) => audit?.root_cause);
+    const tracedAudits = pastTraces.length ? pastTraces : (report.root_cause ? [report] : []);
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <SubCard title="QA Checker 对齐结果" extra={<Pill tone={tone}>{report.verdict || "—"}</Pill>}>
+        <SubCard title="QA Checker 编排审计结果" extra={<Pill tone={tone}>{report.verdict || "—"}</Pill>}>
           <KeyValue
             items={[
-              ["作用域一致", bool(report.scope_ok)],
-              ["偏移警告", bool(report.drift_detected)],
+              ["审计范围", report.finish_decision ? "结案决定与新增轮次" : (report.audit_scope || "orchestration")],
+              ["新增轮次", rounds.length ? rounds.join("、") : "—"],
+              ["错误严重等级", report.error_severity || "none"],
+              ["作用域一致", bool(report.is_aligned ?? report.scope_ok)],
+              ["偏移警告", bool(report.has_scope_drift ?? report.drift_detected)],
               ["摘要", report.summary || "—"],
-              ["返工指示", report.revise_instructions || "无"],
+              ["纠偏指令", redirects.length ? redirects.join("；") : (report.revise_instructions || "无")],
             ]}
           />
         </SubCard>
+        {tracedAudits.length ? (
+          <SubCard title="历史溯源">
+            {tracedAudits.map(({ root_cause: cause, timestamp }, index) => (
+              <KeyValue key={timestamp || index} items={[
+                ["问题起点", `第 ${cause.round_no} 轮`],
+                ["原因", cause.description],
+                ["证据", cause.evidence],
+              ]} />
+            ))}
+          </SubCard>
+        ) : null}
         <ToolEventsSection node={node} events={asArray(values.tool_events)} />
       </div>
     );

@@ -55,8 +55,26 @@ class BudgetExceededError(CodeGuardError):
     """预算熔断。"""
 
 
+class OrchestrationEscalationError(CodeGuardError):
+    """QA Checker 发现严重编排错误（critical），强制中止自动编排并交由人工处理。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        severity: str = "critical",
+        errors: list[dict] | None = None,
+        qa_report: dict | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.severity = severity
+        self.errors = list(errors or [])
+        self.qa_report = dict(qa_report or {})
+
+
 __all__ = [
     "CodeGuardError", "RetryableError", "LLMTimeoutError", "NonRetryableError", "ConfigError",
     "MissingConfigError", "PolicyError", "SandboxError", "GitHubError",
     "GitHubAuthError", "AgentError", "CoordinatorError", "BudgetExceededError",
+    "OrchestrationEscalationError",
 ]

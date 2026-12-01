@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..agents.fixer import run_coder_agent
-from ..agents.qa_checker import run_qa_checker
+from ..agents.qa_checker import run_orchestration_qa_checker
 from ..engine.diff import (
     apply_patch,
     diff_stats,
@@ -18,7 +18,7 @@ from ..engine.diff import (
 from ..engine.patch import preserves_existing_tests, validate_fix_patch
 from ..engine.repo_map import build_repo_map, is_test_path, read_context, related_files
 from ..engine.tier import classify_tier
-from ..errors import AgentError
+from ..errors import AgentError, OrchestrationEscalationError
 from ..models import (
     IMPORTANCE_APPROVALS,
     IMPORTANCE_TO_TIER,
@@ -47,6 +47,7 @@ from ._helpers import (
     make_issue,
     now_iso,
     repo_root_path,
+    safe_tree_hash,
     run_policy_checks,
     run_prepare_commands,
     run_sandbox_command,
@@ -55,6 +56,7 @@ from ._helpers import (
     tool_update,
     update_progress,
 )
+from .orchestrator import record_agent_result
 
 _FORBIDDEN_PREFIXES = (".github/workflows/", ".codeguard/")
 
@@ -119,6 +121,13 @@ def coder_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
             "fix_round": round_no,
             "error": "没有可修复的授权文件",
             "open_issues": [make_issue("coder", "scope", "没有可修复的授权文件")],
+            **record_agent_result(
+                state,
+                agent="coder",
+                status="failed",
+                summary="Coder 无法执行：没有可修复的授权文件",
+                detail={"fix_round": round_no, "error": "scope"},
+            ),
         }
 
     fix_root = Path(ctx.cfg.data_dir) / job_id / f"fix_{round_no}"
@@ -139,7 +148,9 @@ def coder_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
     limits = tool_limits_for(policy, tier=tier_from_state(state))
     repo_context = read_context(fix_root, allowed_sources[:12], max_chars_per_file=4500, max_total=24000)
     validation_logs = str((state.get("validation_report") or {}).get("logs") or "")
-    qa_feedback = state.get("qa_report") if (state.get("qa_report") or {}).get("verdict") == "revise" else None
+    qa_feedback = state.get("orchestration_qa_feedback") or (
+        state.get("qa_report") if (state.get("qa_report") or {}).get("verdict") == "revise" else None
+    )
 
     costs: list[dict] = []
     tool_events: list[dict] = []
@@ -166,6 +177,13 @@ def coder_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
             "error": str(exc),
             "open_issues": [make_issue("coder", "llm_error", str(exc))],
             "fix_history": [{"round": round_no, "error": str(exc), "timestamp": now_iso()}],
+            **record_agent_result(
+                state,
+                agent="coder",
+                status="failed",
+                summary=f"第 {round_no} 轮 Coder 执行失败: {exc}",
+                detail={"fix_round": round_no, "error": str(exc)},
+            ),
             **tool_update(tool_events),
             **cost_update(state, costs, ctx.cfg),
         }
@@ -180,6 +198,13 @@ def coder_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
             "error": "Coder 未产出有效代码补丁",
             "open_issues": [make_issue("coder", "empty_patch", "Coder 未产出有效代码补丁")],
             "fix_history": [{"round": round_no, "error": "empty_patch", "timestamp": now_iso()}],
+            **record_agent_result(
+                state,
+                agent="coder",
+                status="failed",
+                summary=f"第 {round_no} 轮 Coder 未产出有效代码补丁",
+                detail={"fix_round": round_no, "error": "empty_patch"},
+            ),
             **tool_update(tool_events),
             **cost_update(state, costs, ctx.cfg),
         }
@@ -199,6 +224,13 @@ def coder_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
                 "error": err,
                 "open_issues": [make_issue("coder", "invalid_patch", err)],
                 "fix_history": [{"round": round_no, "error": err, "timestamp": now_iso()}],
+                **record_agent_result(
+                    state,
+                    agent="coder",
+                    status="failed",
+                    summary=f"第 {round_no} 轮 Coder 补丁校验失败: {err}",
+                    detail={"fix_round": round_no, "error": err},
+                ),
                 **tool_update(tool_events),
                 **cost_update(state, costs, ctx.cfg),
             }
@@ -217,6 +249,13 @@ def coder_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
                 "error": err,
                 "open_issues": [make_issue("coder", "invalid_patch", err)],
                 "fix_history": [{"round": round_no, "error": err, "timestamp": now_iso()}],
+                **record_agent_result(
+                    state,
+                    agent="coder",
+                    status="failed",
+                    summary=f"第 {round_no} 轮 Coder 补丁校验失败: {err}",
+                    detail={"fix_round": round_no, "error": err},
+                ),
                 **tool_update(tool_events),
                 **cost_update(state, costs, ctx.cfg),
             }
@@ -228,6 +267,13 @@ def coder_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
                     "fix_round": round_no,
                     "error": err_t,
                     "open_issues": [make_issue("coder", "invalid_patch", err_t)],
+                    **record_agent_result(
+                        state,
+                        agent="coder",
+                        status="failed",
+                        summary=f"第 {round_no} 轮 Coder 越界修改测试文件: {rel}",
+                        detail={"fix_round": round_no, "error": err_t},
+                    ),
                     **tool_update(tool_events),
                     **cost_update(state, costs, ctx.cfg),
                 }
@@ -238,6 +284,13 @@ def coder_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
                 "fix_round": round_no,
                 "error": f"应用修复补丁失败: {out}",
                 "open_issues": [make_issue("coder", "apply_failed", out)],
+                **record_agent_result(
+                    state,
+                    agent="coder",
+                    status="failed",
+                    summary=f"第 {round_no} 轮应用修复补丁失败: {out}",
+                    detail={"fix_round": round_no, "error": out},
+                ),
                 **tool_update(tool_events),
                 **cost_update(state, costs, ctx.cfg),
             }
@@ -266,11 +319,25 @@ def coder_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
         "fix_history": [{
             "round": round_no,
             "files": final_files,
+            "tree_hash": fix_hash,
+            "authorized_files": list(dict.fromkeys(allowed_sources + allowed_tests)),
             "explanation": fix_res.explanation,
             "rag_memory_ids_used": fix_res.rag_memory_ids_used,
             "timestamp": now_iso(),
         }],
         "status": "fixed",
+        **record_agent_result(
+            state,
+            agent="coder",
+            status="ok",
+            summary=f"第 {round_no} 轮 Coder 完成修复，修改文件 {final_files}，处理问题 {fix_res.addressed_finding_ids}",
+            detail={
+                "fix_round": round_no,
+                "modified_files": final_files,
+                "addressed_finding_ids": list(fix_res.addressed_finding_ids),
+                "unfixable_finding_ids": list(fix_res.unfixable_finding_ids),
+            },
+        ),
     }
     update.update(tool_update(tool_events))
     update.update(cost_update(state, costs, ctx.cfg))
@@ -279,11 +346,42 @@ def coder_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
 
 
 def qa_checker_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
-    """Node 6：QA Checker 监督防偏航，未对齐时直接打回 Coder 返工。"""
+    """Audit new orchestration decisions at a periodic or finish checkpoint."""
     job_id = state.get("job_id", "")
-    round_no = int(state.get("fix_round", 1) or 1)
-    max_fix_rounds = int(getattr(ctx.cfg, "max_fix_rounds", 5) or 5)
-    update_progress(ctx, job_id, f"Node 6: QA Checker 核查第 {round_no} 轮修复一致性...", 72)
+    cur_round = int(state.get("orchestration_round", 0) or 0)
+    last_audited = int(state.get("last_qa_audited_round", 0) or 0)
+    audit_count = int(state.get("qa_audit_count", 0) or 0)
+    rev_count = int(state.get("qa_revision_count", 0) or 0)
+    max_qa_revisions = int(getattr(ctx.cfg, "max_qa_revisions", 2) or 2)
+    decision = state.get("orchestrator_decision") or {}
+    finish_decision = decision if decision.get("action") == "finish" else None
+    finish_context = None
+    if finish_decision is not None:
+        tree_hash = safe_tree_hash(state)
+        finish_context = {
+            "decision": finish_decision,
+            "candidate": state.get("candidate"),
+            "reviewed_current_tree": bool(tree_hash and tree_hash == state.get("reviewed_tree_hash")),
+            "verified_current_tree": bool(tree_hash and tree_hash == state.get("verified_tree_hash")),
+            "escalation_reason": state.get("escalation_reason") or "",
+        }
+    audit_label = "结案决定与新增记录" if finish_decision else f"第 {last_audited + 1} 至 {cur_round} 轮编排记录"
+    update_progress(ctx, job_id, f"Node 6: QA Checker 正在审查{audit_label}...", 72)
+
+    records = list(state.get("orchestration_records") or [])
+    audited_window = [r for r in records if int(r.get("round_no") or 0) > last_audited]
+    previous_finishes = [
+        {**audit["finish_decision"], "round_no": int(audit.get("round") or 0), "qa_verdict": audit.get("verdict")}
+        for audit in (state.get("qa_history") or [])
+        if audit.get("finish_decision")
+    ]
+    pending_feedback = state.get("orchestration_qa_feedback") or {}
+    fix_result = state.get("fix_result") or {}
+    fix_hash = fix_result.get("tree_hash")
+    patch_authorized_files = next((
+        fix.get("authorized_files") for fix in reversed(state.get("fix_history") or [])
+        if fix_hash and fix.get("tree_hash") == fix_hash and "authorized_files" in fix
+    ), None)
 
     root = repo_root_path(state)
     policy = load_state_policy(state)
@@ -293,18 +391,32 @@ def qa_checker_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
     costs: list[dict] = []
     tool_events: list[dict] = []
     try:
-        report, costs, tool_events = run_qa_checker(
+        report, costs, tool_events = run_orchestration_qa_checker(
             ctx,
-            fix_directive=state.get("fix_directive") or {},
-            fix_result=state.get("fix_result") or {},
+            orchestration_records=records + previous_finishes,
+            audited_window=audited_window,
+            pr_brief=state.get("pr_brief"),
+            findings=list(state.get("findings") or []),
+            fix_directive=state.get("fix_directive"),
+            fix_result=fix_result,
             actual_patch=state.get("fix_patch", ""),
-            round_no=round_no,
-            max_fix_rounds=max_fix_rounds,
+            patch_authorized_files=patch_authorized_files,
+            validation_report=state.get("validation_report"),
+            orchestration_round=cur_round,
+            qa_audit_count=audit_count,
+            qa_revision_count=rev_count,
+            max_qa_revisions=max_qa_revisions,
+            finish_context=finish_context,
+            pending_feedback={
+                "summary": pending_feedback.get("summary", ""),
+                "redirect_instructions": pending_feedback.get("redirect_instructions", []),
+            } if finish_decision and pending_feedback else None,
             tools=tools,
             limits=limits,
             tier=tier_from_state(state),
+            raise_on_critical=False,
         )
-    except (AgentError, Exception) as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         return {
             "status": "qa_failed",
             "error": f"qa_checker 调用失败: {exc}",
@@ -314,24 +426,94 @@ def qa_checker_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
             **cost_update(state, costs, ctx.cfg),
         }
 
-    escalation = str(state.get("escalation_reason") or "")
-    if report.verdict == "escalate":
-        escalation = report.summary or "QA Checker 判定修复偏航且超出可自动修复范围"
+    report_dict = report.model_dump(mode="json")
+    if finish_decision is not None:
+        report_dict["finish_decision"] = finish_decision
 
-    update: dict[str, Any] = {
-        "qa_report": report.model_dump(mode="json"),
-        "qa_history": [{"round": round_no, **report.model_dump(mode="json"), "timestamp": now_iso()}],
-        "escalation_reason": escalation,
+    if report.verdict == "escalate":
+        exc = OrchestrationEscalationError(
+            report.summary,
+            severity=report.error_severity,
+            errors=report_dict["orchestration_errors"],
+            qa_report=report_dict,
+        )
+        if getattr(ctx.cfg, "raise_on_orchestration_escalation", False):
+            raise exc
+        escalation_msg = (
+            f"QA Checker 发现严重编排错误（severity={exc.severity}），"
+            f"已中止自动编排并交由人工审核与修改该 PR：{exc}"
+        )
+        emit_event(ctx, job_id, "qa_escalated", {
+            "round": cur_round,
+            "severity": exc.severity,
+            "error": str(exc),
+        })
+        return {
+            "qa_report": report_dict,
+            "qa_history": [{"round": cur_round, **report_dict, "timestamp": now_iso()}],
+            "last_qa_audited_round": cur_round,
+            "qa_audit_count": audit_count + 1,
+            "orchestration_escalated": True,
+            "orchestration_qa_feedback": None,
+            "escalation_reason": escalation_msg,
+            "requires_human": True,
+            "outcome": Outcome.blocked_human.value,
+            "error": escalation_msg,
+            "status": "qa_escalated",
+            "errors": [{"type": "OrchestrationEscalationError", "detail": str(exc), "timestamp": now_iso()}],
+            "agent_issues": [make_issue("qa_checker", "orchestration_escalation", str(exc))],
+            "events": [{
+                "event": "qa_escalated",
+                "round": cur_round,
+                "severity": exc.severity,
+                "timestamp": now_iso(),
+            }],
+            **tool_update(tool_events),
+            **cost_update(state, costs, ctx.cfg),
+        }
+    next_rev_count = 0 if report.verdict == "pass" else (rev_count + 1)
+    feedback = report_dict if report.verdict == "revise" else None
+    qa_status = "ok" if report.verdict == "pass" else "needs_action"
+
+    update = {
+        "qa_report": report_dict,
+        "qa_history": [{"round": cur_round, **report_dict, "timestamp": now_iso()}],
+        "last_qa_audited_round": cur_round,
+        "qa_audit_count": audit_count + 1,
+        "qa_revision_count": next_rev_count,
+        "orchestration_qa_feedback": feedback,
         "status": f"qa_{report.verdict}",
-        "events": [{"event": "qa_checked", "round": round_no, "verdict": report.verdict, "timestamp": now_iso()}],
+        **record_agent_result(
+            state,
+            agent="qa_checker",
+            status=qa_status,
+            summary=(
+                f"QA Checker 第 {audit_count + 1} 次编排审计（第 {cur_round} 轮）："
+                f"verdict={report.verdict}, severity={report.error_severity}，{report.summary[:120]}"
+            ),
+            detail={
+                "audited_rounds": report.audited_rounds,
+                "verdict": report.verdict,
+                "error_severity": report.error_severity,
+                "redirect_instructions": report.redirect_instructions,
+            },
+            update_record=False,
+        ),
+        "events": [{
+            "event": "qa_checked",
+            "round": cur_round,
+            "verdict": report.verdict,
+            "error_severity": report.error_severity,
+            "timestamp": now_iso(),
+        }],
     }
     update.update(tool_update(tool_events))
     update.update(cost_update(state, costs, ctx.cfg))
     emit_event(ctx, job_id, "qa_checked", {
-        "round": round_no,
+        "round": cur_round,
         "verdict": report.verdict,
-        "is_aligned": report.is_aligned,
-        "has_scope_drift": report.has_scope_drift,
+        "error_severity": report.error_severity,
+        "has_orchestration_error": report.has_orchestration_error,
     })
     return update
 
@@ -387,9 +569,18 @@ def verify_gate_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
             error=f"prepare 失败: {prepare_err}",
         )
         emit_event(ctx, job_id, "verify_gate_done", {"status": report.status.value})
+        action = str((state.get("orchestrator_decision") or {}).get("action") or "")
         return {
             "validation_report": report.model_dump(mode="json"),
             "status": "verify_infra_error",
+            **record_agent_result(
+                state,
+                agent="verify_gate",
+                status="failed",
+                summary=f"Verify Gate prepare 基础设施异常: {prepare_err}",
+                detail={"status": report.status.value, "error": prepare_err},
+                update_record=(action == "call_coder"),
+            ),
         }
 
     # 3. 策略声明的 Lint / Typecheck 等 checks
@@ -481,10 +672,19 @@ def verify_gate_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
         report = report.model_copy(update={"checks": checks})
 
     emit_event(ctx, job_id, "verify_gate_done", {"status": report.status.value})
+    action = str((state.get("orchestrator_decision") or {}).get("action") or "")
     if report.status == SandboxStatus.infra_error:
         return {
             "validation_report": report.model_dump(mode="json"),
             "status": "verify_infra_error",
+            **record_agent_result(
+                state,
+                agent="verify_gate",
+                status="failed",
+                summary=f"Verify Gate 沙箱基础设施异常: {report.error}",
+                detail={"status": report.status.value, "error": report.error},
+                update_record=(action == "call_coder"),
+            ),
         }
     if report.status == SandboxStatus.failed:
         return _validation_failure_update(state, report, current_hash, changed)
@@ -526,6 +726,8 @@ def verify_gate_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
     ):
         escalation = "达到最大审查轮次上限，最终修复尚未经复审，需人工确认"
 
+    action = str((state.get("orchestrator_decision") or {}).get("action") or "")
+    verify_prefix = "Coder 修复后 Verify Gate " if action == "call_coder" else "Verify Gate "
     return {
         "validation_report": report.model_dump(mode="json"),
         "verified_tree_hash": current_hash,
@@ -533,6 +735,20 @@ def verify_gate_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
         "risk_tier": updated_risk.model_dump(mode="json"),
         "escalation_reason": escalation,
         "status": "verified_passed",
+        **record_agent_result(
+            state,
+            agent="verify_gate",
+            status="ok",
+            summary=f"{verify_prefix}验证通过（语法/Lint/回归测试全绿，tree={current_hash[:10]}）",
+            detail={
+                "status": "passed",
+                "repro_passed": report.repro_passed,
+                "regression_passed": report.regression_passed,
+                "tree_hash": current_hash,
+                "fix_files": list(state.get("fix_files") or []),
+            },
+            update_record=(action == "call_coder"),
+        ),
         "events": [{"event": "verify_gate_passed", "tree_hash": current_hash[:12], "timestamp": now_iso()}],
     }
 
@@ -568,10 +784,24 @@ def _validation_failure_update(
             acceptance_criteria=["修复后通过 Verify Gate 的语法、Lint 与全部测试"],
             summary="Verify Gate 失败自动生成修复指令",
         )
+    action = str((state.get("orchestrator_decision") or {}).get("action") or "")
+    verify_prefix = "Coder 修复后 Verify Gate " if action == "call_coder" else "Verify Gate "
     return {
         "validation_report": report.model_dump(mode="json"),
         "fix_directive": directive.model_dump(mode="json"),
         "status": "verify_failed",
+        **record_agent_result(
+            state,
+            agent="verify_gate",
+            status="needs_action",
+            summary=f"{verify_prefix}验证失败: {report.error or '语法/Lint/测试未通过'}",
+            detail={
+                "status": "failed",
+                "error": report.error,
+                "logs": (report.logs or "")[:500],
+            },
+            update_record=(action == "call_coder"),
+        ),
         "events": [{"event": "verify_gate_failed", "error": report.error[:120], "timestamp": now_iso()}],
     }
 

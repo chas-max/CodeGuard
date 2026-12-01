@@ -12,6 +12,7 @@ from typing import Any
 
 NODE_ORDER = [
     "prepare_context",
+    "orchestrator",
     "pr_reader",
     "dispatch_reviewers",
     "review_logic",
@@ -31,6 +32,7 @@ NODE_ORDER = [
 
 NODE_LABELS = {
     "prepare_context": "前置准备",
+    "orchestrator": "编排调度",
     "pr_reader": "PR 理解",
     "dispatch_reviewers": "并行分发",
     "review_logic": "逻辑审查",
@@ -59,6 +61,7 @@ NODE_LABELS = {
 
 NODE_DESCRIPTIONS = {
     "prepare_context": "并行搭建 RepoMap、base 分支策略、文件分区与静态/规则扫描",
+    "orchestrator": "中央编排 Agent：根据子 Agent 返回结果选择性调度检查/修复/PR 提取或结案",
     "pr_reader": "结构化解析 PR 意图与改动类型，结合下限确定性单调分级",
     "dispatch_reviewers": "按审查策略选择并行角色并传递所需证据",
     "review_logic": "审查逻辑错误、状态流转与边界处理",
@@ -67,7 +70,7 @@ NODE_DESCRIPTIONS = {
     "review_tests": "审查测试覆盖、断言质量与回归风险",
     "synthesize_findings": "确定性坐标对齐、去重，并签发 FixDirective 契约",
     "coder_agent": "结合程序化记忆 RAG 与 Docker 沙箱执行定向修复",
-    "qa_checker": "核对 Coder 实际 diff 与 FixDirective 是否一致、未偏题",
+    "qa_checker": "定期及结案时审计新增编排决定，发现问题后查阅历史并定位起点",
     "verify_gate": "在提交与合并前跑 AST/lint/策略/单测并触发多轮增量复审",
     "summary_and_submit": "提交更新 PR（继承不降级的重要等级）并发布结构化摘要",
     "merge_gate": "确定性门控：tree hash/SHA 绑定、QA/Verify 全绿、分级审批",
@@ -128,6 +131,11 @@ def node_summary(node: str, values: dict) -> str:
         files = _count(v.get("changed_files"))
         det = len(v.get("findings") or [])
         return f"level={v.get('importance_level', '-')} · tier={risk.get('tier', '-')} · 文件 {files} · 静态问题 {det}"
+    if node == "orchestrator":
+        dec = v.get("orchestrator_decision") or {}
+        action = dec.get("action") or "-"
+        rno = int(v.get("orchestration_round") or 0)
+        return f"第 {rno} 轮 · action={action} · {dec.get('reason', '')}"[:120]
     if node == "pr_reader":
         lvl = v.get("importance_level", "-")
         iv = v.get("issue_verification") or {}
@@ -153,7 +161,9 @@ def node_summary(node: str, values: dict) -> str:
         return f"round={v.get('fix_round', 0)} · 修改 {len(files)} 个文件"
     if node == "qa_checker":
         report = v.get("qa_report") or {}
-        return f"verdict={report.get('verdict', '-')} · {report.get('summary', '')}"[:120]
+        sev = report.get("error_severity", "none")
+        scope = report.get("audit_scope", "orchestration")
+        return f"scope={scope} · verdict={report.get('verdict', '-')} · sev={sev} · {report.get('summary', '')}"[:120]
     if node == "verify_gate":
         report = v.get("validation_report") or {}
         return f"沙箱 {report.get('status', '-')} · regression={report.get('regression_passed')}"

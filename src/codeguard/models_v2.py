@@ -19,6 +19,9 @@ ReviewerRole = Literal[
     "review_architecture",
     "review_tests",
 ]
+OrchestratorAction = Literal["call_pr_reader", "call_reviewers", "call_coder", "finish"]
+ReviewerDispatchMode = Literal["single", "parallel_all", "subset"]
+OrchestrationErrorSeverity = Literal["none", "minor", "major", "critical"]
 
 REVIEWER_ROLES: tuple[ReviewerRole, ...] = (
     "review_logic",
@@ -173,6 +176,94 @@ class FixExecutionResult(BaseModel):
     tree_hash: str = ""
 
 
+class OrchestratorDecision(BaseModel):
+    """编排 Agent（orchestrator）每轮的调度决策契约。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    action: OrchestratorAction
+    reviewer_mode: ReviewerDispatchMode = "parallel_all"
+    selected_reviewers: list[ReviewerRole] = Field(default_factory=list)
+    reason: str = ""
+    expected_goal: str = ""
+    instructions: str = ""
+    finish_reason: str = ""
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _normalize_reviewers(self) -> "OrchestratorDecision":
+        if self.action != "call_reviewers":
+            return self
+        deduped: list[ReviewerRole] = []
+        for role in self.selected_reviewers:
+            if role in REVIEWER_ROLES and role not in deduped:
+                deduped.append(role)
+        if self.reviewer_mode == "parallel_all":
+            self.selected_reviewers = list(REVIEWER_ROLES) if not deduped else deduped
+            if len(self.selected_reviewers) == 1:
+                self.reviewer_mode = "single"
+            elif len(self.selected_reviewers) == len(REVIEWER_ROLES):
+                self.reviewer_mode = "parallel_all"
+            else:
+                self.reviewer_mode = "subset"
+            return self
+        if self.reviewer_mode == "single":
+            self.selected_reviewers = [deduped[0]] if deduped else ["review_logic"]
+            return self
+        # subset 或其他情形
+        if not deduped:
+            self.selected_reviewers = list(REVIEWER_ROLES)
+            self.reviewer_mode = "parallel_all"
+        elif len(deduped) == 1:
+            self.selected_reviewers = deduped
+            self.reviewer_mode = "single"
+        elif len(deduped) == len(REVIEWER_ROLES):
+            self.selected_reviewers = deduped
+            self.reviewer_mode = "parallel_all"
+        else:
+            self.selected_reviewers = deduped
+            self.reviewer_mode = "subset"
+        return self
+
+
+class OrchestrationRecord(BaseModel):
+    """单轮编排记录：保存调度原因、目标 Agent、预期目标与被调用 Agent 返回结果。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    round_no: int = 1
+    action: OrchestratorAction
+    targets: list[str] = Field(default_factory=list)
+    dispatch_mode: str = "single"
+    reason: str = ""
+    expected_goal: str = ""
+    result_summary: str = ""
+    result_status: Literal["pending", "ok", "needs_action", "failed", "blocked", "completed"] = "pending"
+    result_detail: dict[str, Any] = Field(default_factory=dict)
+    qa_feedback_applied: str = ""
+    timestamp: str = ""
+
+
+class OrchestrationErrorItem(BaseModel):
+    """QA Checker 发现的单条编排错误记录。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    round_no: int = 0
+    error_type: str = ""
+    severity: OrchestrationErrorSeverity = "minor"
+    description: str = ""
+    evidence: str = ""
+
+
+class OrchestrationRootCause(BaseModel):
+    """Evidence linking an audit finding to an earlier orchestration decision."""
+
+    round_no: int | None = Field(default=None, ge=0)
+    description: str = ""
+    evidence: str = ""
+
+
 class QAItemCheck(BaseModel):
     """QA Checker 对单条 FixDirective 问题项的对账结论。"""
 
@@ -185,10 +276,16 @@ class QAItemCheck(BaseModel):
 
 
 class QACheckReport(BaseModel):
-    """Node 6 (qa_checker) 的结构化一致性与防偏航监督报告。"""
+    """Node 6 (qa_checker) 的结构化防偏航与周期性编排审计报告。"""
 
     model_config = ConfigDict(extra="ignore")
 
+    audit_scope: Literal["orchestration", "coder"] = "orchestration"
+    audited_rounds: list[int] = Field(default_factory=list)
+    has_orchestration_error: bool = False
+    error_severity: OrchestrationErrorSeverity = "none"
+    orchestration_errors: list[OrchestrationErrorItem] = Field(default_factory=list)
+    root_cause: OrchestrationRootCause | None = None
     verdict: Literal["pass", "revise", "escalate"] = "pass"
     is_aligned: bool = True
     has_scope_drift: bool = False
@@ -200,6 +297,17 @@ class QACheckReport(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_pass_invariants(self) -> "QACheckReport":
+        if self.error_severity == "critical":
+            self.verdict = "escalate"
+            self.has_orchestration_error = True
+            self.is_aligned = False
+            return self
+        if self.error_severity in ("minor", "major") or self.has_orchestration_error:
+            self.has_orchestration_error = True
+            self.is_aligned = False
+            if self.verdict == "pass":
+                self.verdict = "revise"
+            return self
         # 若检测到偏移或未对齐，不允许保留 pass 结论，确定性降级为 revise
         if self.verdict == "pass" and (not self.is_aligned or self.has_scope_drift):
             self.verdict = "revise"
@@ -287,6 +395,9 @@ class ProceduralMemoryRecord(BaseModel):
 __all__ = [
     "ImportanceLevel",
     "ReviewerRole",
+    "OrchestratorAction",
+    "ReviewerDispatchMode",
+    "OrchestrationErrorSeverity",
     "REVIEWER_ROLES",
     "REVIEWER_LABELS",
     "IMPORTANCE_RANK",
@@ -300,6 +411,9 @@ __all__ = [
     "PRBrief",
     "ReviewerMemory",
     "PerspectiveReviewOutput",
+    "OrchestratorDecision",
+    "OrchestrationRecord",
+    "OrchestrationErrorItem",
     "FixDirective",
     "FixExecutionResult",
     "QAItemCheck",

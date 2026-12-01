@@ -8,26 +8,27 @@ from codeguard.state import ReviewState, initial_state
 from tests.fakes import FakeGitHub, FakeProvider, FakeSandbox
 
 EXPECTED = {
-    "prepare_context": {"pr_reader", "persist_memory_and_finalize"},
-    "pr_reader": {"dispatch_reviewers", "persist_memory_and_finalize"},
+    "prepare_context": {"orchestrator", "persist_memory_and_finalize"},
+    "orchestrator": {
+        "pr_reader", "dispatch_reviewers", "coder_agent",
+        "qa_checker", "persist_memory_and_finalize",
+    },
+    "pr_reader": {"orchestrator", "qa_checker", "persist_memory_and_finalize"},
     "dispatch_reviewers": {*REVIEWER_BRANCH_NODES, "synthesize_findings"},
-    "synthesize_findings": {
-        "coder_agent", "verify_gate", "summary_and_submit", "persist_memory_and_finalize",
-    },
-    "coder_agent": {"qa_checker", "summary_and_submit", "persist_memory_and_finalize"},
-    "qa_checker": {
-        "verify_gate", "coder_agent", "summary_and_submit", "persist_memory_and_finalize",
-    },
+    "synthesize_findings": {"orchestrator", "qa_checker", "persist_memory_and_finalize"},
+    "coder_agent": {"verify_gate", "orchestrator", "qa_checker", "persist_memory_and_finalize"},
     "verify_gate": {
-        "dispatch_reviewers", "coder_agent", "summary_and_submit", "persist_memory_and_finalize",
+        "orchestrator", "qa_checker", "summary_and_submit", "persist_memory_and_finalize",
     },
-    "summary_and_submit": {"merge_gate", "persist_memory_and_finalize"},
+    "qa_checker": {"orchestrator", "verify_gate", "summary_and_submit", "persist_memory_and_finalize"},
+    "summary_and_submit": {"qa_checker", "merge_gate", "persist_memory_and_finalize"},
     "merge_gate": {"merge", "human_approval", "persist_memory_and_finalize"},
     "human_approval": {"merge_gate", "human_approval", "persist_memory_and_finalize"},
 }
 
 EXPECTED_NODES = {
     "prepare_context",
+    "orchestrator",
     "pr_reader",
     "dispatch_reviewers",
     *REVIEWER_BRANCH_NODES,
@@ -67,6 +68,18 @@ def test_path_maps_match_routes(tmp_path):
     assert ("merge", "persist_memory_and_finalize") in edges
 
 
+def test_summary_queued_by_older_checkpoint_goes_through_finish_audit(tmp_path):
+    nodes = _nodes(tmp_path)
+    state = {
+        "orchestrator_decision": {"action": "finish", "reason": "Ready"},
+        "qa_report": {"verdict": "pass", "audited_rounds": [1]},
+        "repo_root": str(tmp_path),
+    }
+    update = nodes.summary_and_submit(state)
+    assert "review_summary" not in update
+    assert nodes.route_after_summary({**state, **update}) == "qa_checker"
+
+
 def test_initial_state_contains_declared_keys():
     pr = PullRequestContext(repo="a/b", number=1, changed_files=[FileChange(path="x.py")])
     st = initial_state(pr, "j")
@@ -80,3 +93,8 @@ def test_initial_state_contains_declared_keys():
     assert "reviewer_memories" in ReviewState.__annotations__
     assert "fix_directive" in ReviewState.__annotations__
     assert "qa_report" in ReviewState.__annotations__
+    assert "orchestration_records" in ReviewState.__annotations__
+    assert "orchestrator_decision" in ReviewState.__annotations__
+    assert st["orchestration_round"] == 0
+    assert st["orchestration_records"] == []
+    assert st["last_qa_audited_round"] == 0

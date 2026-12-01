@@ -53,6 +53,7 @@ from ._helpers import (
     tool_update,
     update_progress,
 )
+from .orchestrator import record_agent_result
 
 
 def prepare_context(state: ReviewState, ctx: Any) -> dict[str, Any]:
@@ -390,6 +391,13 @@ def pr_reader_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
             "error": f"pr_reader 失败: {exc}",
             "outcome": Outcome.infra_failed.value,
             "agent_issues": [make_issue("pr_reader", "llm_error", str(exc))],
+            **record_agent_result(
+                state,
+                agent="pr_reader",
+                status="failed",
+                summary=f"pr_reader 提取失败: {exc}",
+                detail={"error": str(exc)},
+            ),
             **tool_update(tool_events),
             **cost_update(state, costs, ctx.cfg),
         }
@@ -448,6 +456,25 @@ def pr_reader_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
             "evidence": list(brief.risk_highlights or brief.affected_modules),
         }
 
+    pr_outcome = update.get("outcome")
+    pr_status = "blocked" if pr_outcome else "ok"
+    pr_summary = (
+        f"PR 信息提取完成（level={final_level}, intent={brief.change_intent}, outcome={pr_outcome}）"
+        if pr_outcome
+        else f"PR 信息提取完成（level={final_level}, intent={brief.change_intent}）：{brief.problem_summary[:120]}"
+    )
+    update.update(record_agent_result(
+        state,
+        agent="pr_reader",
+        status=pr_status,
+        summary=pr_summary,
+        detail={
+            "importance_level": final_level,
+            "change_intent": brief.change_intent,
+            "outcome": pr_outcome,
+            "affected_modules": list(brief.affected_modules or []),
+        },
+    ))
     update.update(tool_update(tool_events))
     update.update(cost_update(state, costs, ctx.cfg))
     emit_event(ctx, job_id, "pr_read_done", {"level": final_level, "intent": brief.change_intent})

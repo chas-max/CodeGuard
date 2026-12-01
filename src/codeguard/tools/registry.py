@@ -21,6 +21,9 @@ from .spec import (
 
 # 每个 Agent 的最小权限工具集合；只有 coder/fixer 拥有写工具与沙箱执行权。
 ROLE_TOOLS: dict[str, tuple[str, ...]] = {
+    "orchestrator": (
+        "read_file", "list_dir", "get_pr_metadata", "query_findings",
+    ),
     "pr_reader": (
         "read_file", "diff_base_head", "get_pr_metadata",
     ),
@@ -162,6 +165,7 @@ TOOL_TIMEOUTS: dict[str, int] = {
 }
 
 ROLE_GROUPS = (
+    "orchestrator",
     "pr_reader",
     "review_logic",
     "review_security",

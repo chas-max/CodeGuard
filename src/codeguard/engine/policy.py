@@ -206,6 +206,7 @@ class AgentRoleTools(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    orchestrator: CapabilityName = "read"
     pr_reader: CapabilityName = "read"
     review_logic: CapabilityName = "read"
     review_security: CapabilityName = "read"

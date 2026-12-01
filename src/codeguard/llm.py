@@ -19,6 +19,8 @@ from .errors import NonRetryableError
 
 # role -> (provider, default model)。可用 MODEL_<ROLE> / PROVIDER_<ROLE> / CODEGUARD_LLM_PROVIDER 覆盖。
 ROLE_MODELS: dict[str, tuple[str, str]] = {
+    "orchestrator": ("deepseek", "deepseek-flash"),
+    "orchestrator_fallback": ("qwen", "qwen3.8-flash"),
     "pr_reader": ("deepseek", "deepseek-flash"),
     "pr_reader_fallback": ("qwen", "qwen3.8-flash"),
     "review_logic": ("deepseek", "deepseek-flash"),
@@ -129,6 +131,11 @@ def _t(enable: bool, budget: int, max_tokens: int, effort: str, label: str) -> T
 
 
 ROLE_THINKING_PROFILES: dict[str, dict[str, ThinkingProfile]] = {
+    "orchestrator": {
+        "T0": _t(False, 0, 1536, "low", "orchestrator:t0_off"),
+        "T1": _t(True, 1024, 2048, "low", "orchestrator:t1"),
+        "T2": _t(True, 1536, 3072, "medium", "orchestrator:t2"),
+    },
     "pr_reader": {
         "T0": _t(False, 0, 1024, "low", "pr_reader:t0_off"),
         "T1": _t(False, 0, 1536, "low", "pr_reader:t1_off"),

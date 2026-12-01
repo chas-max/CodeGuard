@@ -100,6 +100,17 @@ def changed_paths_from_state(state: ReviewState) -> list[str]:
     return [f.get("path", "") for f in state.get("changed_files", []) if f.get("path")]
 
 
+def needs_finish_audit(state: ReviewState) -> bool:
+    """Require a passing audit for the exact finish decision before delivery."""
+    decision = state.get("orchestrator_decision") or {}
+    qa_report = state.get("qa_report") or {}
+    return (
+        decision.get("action") == "finish"
+        and not state.get("orchestration_escalated")
+        and (qa_report.get("verdict") != "pass" or qa_report.get("finish_decision") != decision)
+    )
+
+
 def reviewer_coverage_ok(state: ReviewState) -> bool:
     """Check that required reviewers covered the exact merge candidate."""
     if state.get("reviewer_strategy") != "targeted":

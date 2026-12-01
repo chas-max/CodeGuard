@@ -1,10 +1,10 @@
-"""LangGraph 状态机拓扑构建（CodeGuard v2：并行 4 路审查 + QA/Verify/Reviewer 5 轮双层闭环）。"""
+"""LangGraph 状态机，包含中央编排、并行审查、周期与结案 QA。"""
 from __future__ import annotations
 
 import sqlite3
 
-from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.checkpoint.sqlite import SqliteSaver
 
 from .nodes import ReviewNodes
 from .state import ReviewState
@@ -18,14 +18,15 @@ REVIEWER_BRANCH_NODES = (
 
 
 def build_graph(nodes: ReviewNodes, checkpointer=None):
-    """构建并编译 CodeGuard v2 状态图。"""
+    """构建并编译 CodeGuard 多 Agent 编排状态图。"""
     g = StateGraph(ReviewState)
 
-    # Node 1 & Node 2
+    # Node 1, Orchestrator & Node 2
     g.add_node("prepare_context", nodes.prepare_context)
+    g.add_node("orchestrator", nodes.orchestrator)
     g.add_node("pr_reader", nodes.pr_reader)
 
-    # Node 3 (并行扇出) & Node 4 (扇入综合)
+    # Node 3 (单路/子集/4路并行扇出) & Node 4 (扇入综合)
     g.add_node("dispatch_reviewers", nodes.dispatch_reviewers)
     g.add_node("review_logic", nodes.review_logic)
     g.add_node("review_security", nodes.review_security)
@@ -33,7 +34,7 @@ def build_graph(nodes: ReviewNodes, checkpointer=None):
     g.add_node("review_tests", nodes.review_tests)
     g.add_node("synthesize_findings", nodes.synthesize_findings)
 
-    # Node 5 & Node 6 & Node 9 (前置验证门禁)
+    # Node 5 & Node 6 (周期性编排审计) & Node 9 (前置验证门禁)
     g.add_node("coder_agent", nodes.coder_agent)
     g.add_node("qa_checker", nodes.qa_checker)
     g.add_node("verify_gate", nodes.verify_gate)
@@ -45,13 +46,24 @@ def build_graph(nodes: ReviewNodes, checkpointer=None):
     g.add_node("merge", nodes.merge)
     g.add_node("persist_memory_and_finalize", nodes.persist_memory_and_finalize)
 
-    # 主流程边与条件路由
+    # 主流程边与编排条件路由
     g.add_edge(START, "prepare_context")
     g.add_conditional_edges(
         "prepare_context",
         nodes.route_after_prepare,
         {
+            "orchestrator": "orchestrator",
+            "persist_memory_and_finalize": "persist_memory_and_finalize",
+        },
+    )
+    g.add_conditional_edges(
+        "orchestrator",
+        nodes.route_after_orchestrator,
+        {
             "pr_reader": "pr_reader",
+            "dispatch_reviewers": "dispatch_reviewers",
+            "coder_agent": "coder_agent",
+            "qa_checker": "qa_checker",
             "persist_memory_and_finalize": "persist_memory_and_finalize",
         },
     )
@@ -59,16 +71,23 @@ def build_graph(nodes: ReviewNodes, checkpointer=None):
         "pr_reader",
         nodes.route_after_pr_reader,
         {
-            "dispatch_reviewers": "dispatch_reviewers",
+            "orchestrator": "orchestrator",
+            "qa_checker": "qa_checker",
             "persist_memory_and_finalize": "persist_memory_and_finalize",
         },
     )
 
     def select_reviewers(state: ReviewState) -> list[str]:
-        if state.get("reviewer_strategy") != "targeted":
-            return list(REVIEWER_BRANCH_NODES)
-        selected = (state.get("reviewer_plan") or {}).get("selection") or {}
-        return [role for role in REVIEWER_BRANCH_NODES if role in selected] or ["synthesize_findings"]
+        orch_roles = [r for r in (state.get("orchestrator_selected_reviewers") or []) if r in REVIEWER_BRANCH_NODES]
+        orch_mode = str(state.get("orchestrator_dispatch_mode") or "")
+        if state.get("reviewer_strategy") == "targeted":
+            if orch_roles and orch_mode in ("single", "subset"):
+                return orch_roles
+            selected = (state.get("reviewer_plan") or {}).get("selection") or {}
+            return [role for role in REVIEWER_BRANCH_NODES if role in selected] or ["synthesize_findings"]
+        if orch_roles:
+            return orch_roles
+        return list(REVIEWER_BRANCH_NODES)
 
     g.add_conditional_edges(
         "dispatch_reviewers",
@@ -82,9 +101,8 @@ def build_graph(nodes: ReviewNodes, checkpointer=None):
         "synthesize_findings",
         nodes.route_after_synthesize,
         {
-            "coder_agent": "coder_agent",
-            "verify_gate": "verify_gate",
-            "summary_and_submit": "summary_and_submit",
+            "orchestrator": "orchestrator",
+            "qa_checker": "qa_checker",
             "persist_memory_and_finalize": "persist_memory_and_finalize",
         },
     )
@@ -92,6 +110,17 @@ def build_graph(nodes: ReviewNodes, checkpointer=None):
         "coder_agent",
         nodes.route_after_coder,
         {
+            "verify_gate": "verify_gate",
+            "orchestrator": "orchestrator",
+            "qa_checker": "qa_checker",
+            "persist_memory_and_finalize": "persist_memory_and_finalize",
+        },
+    )
+    g.add_conditional_edges(
+        "verify_gate",
+        nodes.route_after_verify_gate,
+        {
+            "orchestrator": "orchestrator",
             "qa_checker": "qa_checker",
             "summary_and_submit": "summary_and_submit",
             "persist_memory_and_finalize": "persist_memory_and_finalize",
@@ -101,18 +130,8 @@ def build_graph(nodes: ReviewNodes, checkpointer=None):
         "qa_checker",
         nodes.route_after_qa,
         {
+            "orchestrator": "orchestrator",
             "verify_gate": "verify_gate",
-            "coder_agent": "coder_agent",
-            "summary_and_submit": "summary_and_submit",
-            "persist_memory_and_finalize": "persist_memory_and_finalize",
-        },
-    )
-    g.add_conditional_edges(
-        "verify_gate",
-        nodes.route_after_verify_gate,
-        {
-            "dispatch_reviewers": "dispatch_reviewers",
-            "coder_agent": "coder_agent",
             "summary_and_submit": "summary_and_submit",
             "persist_memory_and_finalize": "persist_memory_and_finalize",
         },
@@ -121,6 +140,7 @@ def build_graph(nodes: ReviewNodes, checkpointer=None):
         "summary_and_submit",
         nodes.route_after_summary,
         {
+            "qa_checker": "qa_checker",
             "merge_gate": "merge_gate",
             "persist_memory_and_finalize": "persist_memory_and_finalize",
         },

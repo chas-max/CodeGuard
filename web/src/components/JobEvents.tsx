@@ -5,7 +5,7 @@ import type { JobEvent, JobEventPage } from "../types";
 import { Alert, Empty, Spinner } from "./ui";
 
 const MODEL_NODES = new Set([
-  "pr_reader", "review_logic", "review_security", "review_architecture", "review_tests",
+  "orchestrator", "pr_reader", "review_logic", "review_security", "review_architecture", "review_tests",
   "coder_agent", "qa_checker", "summary_and_submit",
 ]);
 

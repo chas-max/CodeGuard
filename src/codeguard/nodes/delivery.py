@@ -33,6 +33,7 @@ from ._helpers import (
     cost_update,
     emit_event,
     load_state_policy,
+    needs_finish_audit,
     now_iso,
     repo_root_path,
     reviewer_coverage_ok,
@@ -43,6 +44,8 @@ from ._helpers import (
 
 def summary_and_submit_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
     """Node 7：生成结构化 Evidence Summary 并更新 PR（继承不降级的重要性等级）。"""
+    if needs_finish_audit(state):
+        return {"status": "finish_qa_pending"}
     job_id = state.get("job_id", "")
     update_progress(ctx, job_id, "Node 7: 生成结构化审查总结并提交更新...", 86)
 
@@ -69,14 +72,16 @@ def summary_and_submit_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
     reviewed_sha = str(state.get("reviewed_sha") or "")
     submitted_pr_number = state.get("submitted_pr_number")
     fix_files = list(state.get("fix_files") or [])
-    qa_verdict = str((state.get("qa_report") or {}).get("verdict") or "")
+    qa_report = state.get("qa_report") or {}
+    qa_verdict = str(qa_report.get("verdict") or "")
+    qa_ok = (not state.get("orchestration_escalated")) and (not qa_verdict or qa_verdict == "pass")
     val_status = str((state.get("validation_report") or {}).get("status") or "")
 
     can_submit_fix = (
         state.get("candidate") == "fix"
         and bool(state.get("fix_patch"))
         and val_status == "passed"
-        and qa_verdict == "pass"
+        and qa_ok
         and not state.get("dry_run")
         and ctx.github is not None
     )
@@ -271,10 +276,13 @@ def merge_gate_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
     if coverage_missing:
         blockers.append("当前候选树的必审覆盖不足，需重新审查")
 
+    if state.get("orchestration_escalated"):
+        blockers.append("QA Checker 发现严重编排错误（critical），已中止自动编排并交由人工审核和修改")
+
+    qa_verdict = str((state.get("qa_report") or {}).get("verdict") or "")
     if state.get("candidate") == "fix":
-        qa_verdict = str((state.get("qa_report") or {}).get("verdict") or "")
-        if qa_verdict != "pass":
-            blockers.append(f"QA Checker 未通过（verdict={qa_verdict or 'none'}）")
+        if qa_verdict and qa_verdict != "pass":
+            blockers.append(f"QA Checker 未通过（verdict={qa_verdict}）")
         if state.get("fix_patch") and not state.get("fix_pushed"):
             blockers.append("修复补丁未推送到 PR 分支，不能自动合并")
         if (state.get("review_summary") or {}).get("submitted_mode") == "new_pr":
@@ -295,8 +303,9 @@ def merge_gate_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
     has_hard_defect = bool(
         blocking_open
         or coverage_missing
+        or state.get("orchestration_escalated")
         or (validation is None or validation.status.value != "passed")
-        or (state.get("candidate") == "fix" and (state.get("qa_report") or {}).get("verdict") != "pass")
+        or (state.get("candidate") == "fix" and qa_verdict and qa_verdict != "pass")
         or new_pr_submitted
     )
     requires_human = (not has_hard_defect) and any("人工" in b or "MERGE_MODE" in b for b in blockers)

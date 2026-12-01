@@ -27,6 +27,7 @@ from .delivery import (
     summary_and_submit_node,
 )
 from .fix_qa import coder_node, qa_checker_node, verify_gate_node
+from .orchestrator import orchestrator_node
 from .reviewers import (
     dispatch_reviewers,
     review_architecture,
@@ -39,6 +40,7 @@ from .routing import (
     route_after_coder,
     route_after_human,
     route_after_merge_gate,
+    route_after_orchestrator,
     route_after_pr_reader,
     route_after_prepare,
     route_after_qa,
@@ -114,8 +116,9 @@ class ReviewNodes:
                 self.sandbox = None
                 self.sandbox_error = str(exc)
 
-        # ── 16 个 v2 节点绑定 ──
+        # ── 17 个多 Agent 节点绑定 ──
         self.prepare_context = functools.partial(prepare_context, ctx=self)
+        self.orchestrator = functools.partial(orchestrator_node, ctx=self)
         self.pr_reader = functools.partial(pr_reader_node, ctx=self)
         self.dispatch_reviewers = functools.partial(dispatch_reviewers, ctx=self)
         self.review_logic = functools.partial(review_logic, ctx=self)
@@ -134,8 +137,9 @@ class ReviewNodes:
             persist_memory_and_finalize_node, ctx=self,
         )
 
-        # ── 9 条条件路由绑定 ──
+        # ── 10 条条件路由绑定 ──
         self.route_after_prepare = functools.partial(route_after_prepare, ctx=self)
+        self.route_after_orchestrator = functools.partial(route_after_orchestrator, ctx=self)
         self.route_after_pr_reader = functools.partial(route_after_pr_reader, ctx=self)
         self.route_after_synthesize = functools.partial(route_after_synthesize, ctx=self)
         self.route_after_coder = functools.partial(route_after_coder, ctx=self)

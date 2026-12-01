@@ -17,6 +17,7 @@ const WorkflowGraph = lazy(() => import("../components/WorkflowGraph"));
 
 const NODE_LABELS: Record<string, string> = {
   prepare_context: "前置准备",
+  orchestrator: "编排调度",
   pr_reader: "PR 理解",
   dispatch_reviewers: "并行分发",
   review_logic: "逻辑审查",
@@ -338,6 +339,10 @@ function pickNodeState(node: string, values: Record<string, any>): Record<string
       "importance_level", "inherited_importance_level", "risk_tier", "policy",
       "code_partition", "changed_files", "diff_stats", "repo_map", "findings",
     ],
+    orchestrator: [
+      "orchestration_round", "orchestrator_decision", "orchestrator_selected_reviewers",
+      "orchestrator_dispatch_mode", "last_agent_result", "orchestration_records",
+    ],
     pr_reader: [
       "pr_brief", "importance_level", "risk_tier", "claim",
       "issue_verification", "repro_tests", "reviewer_memories",
@@ -349,7 +354,10 @@ function pickNodeState(node: string, values: Record<string, any>): Record<string
     review_tests: ["reviewer_outputs", "reviewer_memories"],
     synthesize_findings: ["findings", "blocking_findings", "fix_directive", "review_decision"],
     coder_agent: ["fix_round", "fix_files", "fix_patch", "fix_tree_hash", "fix_history"],
-    qa_checker: ["qa_report", "qa_history", "escalation_reason"],
+    qa_checker: [
+      "qa_report", "qa_history", "qa_audit_count", "qa_revision_count",
+      "orchestration_qa_feedback", "orchestration_escalated", "escalation_reason",
+    ],
     verify_gate: ["validation_report", "verified_tree_hash", "reviewed_sha", "reviewed_tree_hash"],
     summary_and_submit: [
       "review_summary", "importance_level", "inherited_importance_level",

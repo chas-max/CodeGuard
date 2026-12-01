@@ -12,7 +12,7 @@ from ..models import (
     max_importance,
     normalize_importance,
 )
-from ..prompts.pr_reader import pr_reader_prompt
+from ..prompts.pr_reader import pr_reader_messages
 from ..prompts.tools import tool_protocol_block
 from ..tools.spec import ToolBox, ToolLimits
 from .base import call_json_with_tools
@@ -60,7 +60,7 @@ def read_pr_context(
         "languages": repo_map.get("languages") or {},
     }
     tools_block = tool_protocol_block(tools.specs(), limits) if tools else ""
-    prompt = pr_reader_prompt(
+    messages = pr_reader_messages(
         pr_context=pr_context,
         code_partition=part_obj.model_dump(mode="json"),
         diff_text=diff_text,
@@ -73,7 +73,7 @@ def read_pr_context(
     payload, costs, events = call_json_with_tools(
         ctx,
         "pr_reader",
-        prompt,
+        messages,
         _PRReaderPayload,
         tools=tools,
         limits=limits,

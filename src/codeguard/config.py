@@ -85,6 +85,10 @@ class Settings:
     max_diff_bytes: int = 2_000_000
     max_fix_rounds: int = 5
     max_review_rounds: int = 5
+    qa_audit_interval: int = 5
+    max_orchestration_rounds: int = 20
+    max_qa_revisions: int = 2
+    raise_on_orchestration_escalation: bool = False
     reviewer_strategy: str = "full"
     recursion_limit: int = 150
     max_job_seconds: int = 1200
@@ -164,6 +168,7 @@ class Settings:
             errors.append("REJECT_CONFIDENCE 必须在 [0,1]")
         for name in (
             "max_pr_files", "max_changed_lines", "max_fix_rounds", "max_review_rounds",
+            "qa_audit_interval", "max_orchestration_rounds", "max_qa_revisions",
             "coordinator_max_parallel", "llm_max_concurrency", "sandbox_max_concurrency",
             "embedding_dim",
         ):
@@ -252,6 +257,10 @@ def load_settings(
         max_diff_bytes=_env_int("MAX_DIFF_BYTES", 2_000_000),
         max_fix_rounds=_env_int("MAX_FIX_ROUNDS", 5),
         max_review_rounds=_env_int("MAX_REVIEW_ROUNDS", 5),
+        qa_audit_interval=_env_int("QA_AUDIT_INTERVAL", 5),
+        max_orchestration_rounds=_env_int("MAX_ORCHESTRATION_ROUNDS", 20),
+        max_qa_revisions=_env_int("MAX_QA_REVISIONS", 2),
+        raise_on_orchestration_escalation=_env_bool("RAISE_ON_ORCHESTRATION_ESCALATION", False),
         reviewer_strategy=_env_str("REVIEWER_STRATEGY", "full").lower(),
         recursion_limit=_env_int("GRAPH_RECURSION_LIMIT", 150),
         max_job_seconds=_env_int("MAX_JOB_SECONDS", 1200),

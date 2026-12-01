@@ -41,6 +41,7 @@ from ._helpers import (
     tool_update,
     update_progress,
 )
+from .orchestrator import record_agent_result
 
 
 def _refresh_deterministic_report(state: ReviewState, ctx: Any) -> dict[str, Any] | None:
@@ -111,12 +112,39 @@ def dispatch_reviewers(state: ReviewState, ctx: Any) -> dict[str, Any]:
         refreshed = _refresh_deterministic_report(state, ctx)
         if refreshed is not None:
             update["deterministic_report"] = report = refreshed
-    selected = len(REVIEWER_ROLES)
+    orch_roles = [r for r in (state.get("orchestrator_selected_reviewers") or []) if r in REVIEWER_ROLES]
+    orch_mode = str(state.get("orchestrator_dispatch_mode") or "")
+    selected = len(orch_roles) if orch_roles else len(REVIEWER_ROLES)
     if targeted:
         plan = build_reviewer_plan(
             state, root=repo_root_path(state), base=base_root_path(state), policy=load_state_policy(state),
             deterministic_report=report, tree_hash=current_hash, round_mode=round_mode, active_diff=active_diff,
         )
+        if orch_roles and orch_mode in ("single", "subset") and not plan.get("syntax_blocked"):
+            sel_map = dict(plan.get("selection") or {})
+            inputs_map = dict(plan.get("inputs") or {})
+            skipped_map = dict(plan.get("skipped") or {})
+            new_sel = {}
+            for r in orch_roles:
+                new_sel[r] = sel_map.get(r) or "orchestrator_selected"
+                if r not in inputs_map:
+                    inputs_map[r] = {
+                        "diff_text": active_diff[:35000],
+                        "repo_context": "",
+                        "rules": [],
+                        "incomplete": False,
+                    }
+                skipped_map.pop(r, None)
+            for r in REVIEWER_ROLES:
+                if r not in new_sel and r not in skipped_map:
+                    skipped_map[r] = "not_selected_by_orchestrator"
+            plan = {
+                **plan,
+                "selection": new_sel,
+                "required": [r for r in (plan.get("required") or []) if r in new_sel] or list(new_sel),
+                "inputs": inputs_map,
+                "skipped": skipped_map,
+            }
         known_findings = [
             *(report.get("findings") or []),
             *(item for item in state.get("findings") or [] if item.get("lifecycle", "open") == "open"
@@ -282,16 +310,25 @@ def synthesize_findings(state: ReviewState, ctx: Any) -> dict[str, Any]:
             "status": "budget_exceeded",
         }
 
-    # 若全部 4 个审查分支都不可用，fail closed 标记 infra_failed
+    # 若当轮被调度的审查分支均不可用，fail closed 标记 infra_failed
+    orch_roles = [r for r in (state.get("orchestrator_selected_reviewers") or []) if r in REVIEWER_ROLES]
+    active_roles = list((plan.get("selection") or {}).keys()) if targeted else (orch_roles or list(REVIEWER_ROLES))
     unavailable_count = sum(
-        1 for role in REVIEWER_ROLES
+        1 for role in active_roles
         if str((outputs.get(role) or {}).get("summary", "")).startswith("unavailable:")
     )
-    if not targeted and unavailable_count == len(REVIEWER_ROLES):
+    if not targeted and active_roles and unavailable_count == len(active_roles):
         return {
             "status": "failed",
-            "error": "全部 4 个并行 Reviewer Agent 均不可用",
+            "error": "本轮调度的 Reviewer Agent 均不可用",
             "outcome": Outcome.infra_failed.value,
+            **record_agent_result(
+                state,
+                agent="reviewers",
+                status="failed",
+                summary="本轮调度的 Reviewer Agent 均不可用",
+                detail={"roles": active_roles},
+            ),
         }
 
     det_findings = list((state.get("deterministic_report") or {}).get("findings") or [])
@@ -406,7 +443,8 @@ def synthesize_findings(state: ReviewState, ctx: Any) -> dict[str, Any]:
         if not coverage_ready:
             update["reviewed_tree_hash"] = ""
     else:
-        selected = dict.fromkeys(REVIEWER_ROLES, "full")
+        orch_roles = [r for r in (state.get("orchestrator_selected_reviewers") or []) if r in REVIEWER_ROLES]
+        selected = dict.fromkeys(orch_roles or REVIEWER_ROLES, "full")
         required = []
         completed = [role for role in selected if (outputs.get(role) or {}).get("coverage_status") == "complete"]
         syntax_blocked = False
@@ -430,6 +468,29 @@ def synthesize_findings(state: ReviewState, ctx: Any) -> dict[str, Any]:
     }]
     if resolved_mem_updates:
         update["reviewer_memories"] = resolved_mem_updates
+    rev_status = (
+        "needs_action"
+        if directive.needs_modification
+        else ("blocked" if (directive.non_fixable_blockers or escalation_reason) else "ok")
+    )
+    update.update(record_agent_result(
+        state,
+        agent="reviewers",
+        status=rev_status,
+        summary=(
+            f"第 {round_no} 轮审查完成（角色={list(selected)}）："
+            f"blocking={len(blocking)}，可自动修复={len(directive.target_findings)}，"
+            f"不可自动修复={len(directive.non_fixable_blockers)}"
+        ),
+        detail={
+            "review_round": round_no,
+            "roles": list(selected),
+            "blocking_count": len(blocking),
+            "needs_modification": directive.needs_modification,
+            "fixable_count": len(directive.target_findings),
+            "non_fixable_count": len(directive.non_fixable_blockers),
+        },
+    ))
     emit_event(ctx, job_id, "synthesized", {
         "round": round_no,
         "blocking": len(blocking),

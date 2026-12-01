@@ -34,3 +34,27 @@ def test_health_and_webhook_signature(monkeypatch, tmp_path):
                                        "X-Hub-Signature-256": sig})
         assert ignored.status_code == 200
         assert ignored.json()["ignored"]
+
+def test_remote_review_forwards_dry_run(monkeypatch):
+    from codeguard import server
+    from codeguard.models import PullRequestContext
+
+    pr = PullRequestContext(repo="acme/test", number=13)
+    calls = []
+
+    def start_review_job(context, *, source, **overrides):
+        calls.append((context, source, overrides))
+        return "job-real-dry-run"
+
+    class Runtime:
+        progress = {}
+
+    monkeypatch.setattr(server, "rt", Runtime())
+    monkeypatch.setattr(server, "_pr_from_github", lambda repo, number: pr)
+    monkeypatch.setattr(server, "_start_job", start_review_job)
+
+    response = TestClient(server.app).post(
+        "/api/reviews", json={"repo": pr.repo, "pr_number": pr.number, "dry_run": True},
+    )
+    assert response.status_code == 200
+    assert calls == [(pr, "api", {"dry_run": True})]

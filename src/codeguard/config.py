@@ -85,6 +85,7 @@ class Settings:
     max_diff_bytes: int = 2_000_000
     max_fix_rounds: int = 5
     max_review_rounds: int = 5
+    reviewer_strategy: str = "full"
     recursion_limit: int = 150
     max_job_seconds: int = 1200
     reject_confidence: float = 0.85
@@ -123,6 +124,11 @@ class Settings:
     data_dir: Path = field(default_factory=lambda: Path("data/jobs"))
     checkpoint_path: Path = field(default_factory=lambda: Path("checkpoints.db"))
     reports_dir: Path = field(default_factory=lambda: Path("reports"))
+    observability_retention_days: int = 30
+    langsmith_enabled: bool = False
+    langsmith_api_key: str | None = field(default=None, repr=False)
+    langsmith_project: str = ""
+    langsmith_endpoint: str = "https://api.smith.langchain.com"
     policy_path: str = ".codeguard/policy.yml"
 
     # ---- provider checks ----
@@ -165,6 +171,8 @@ class Settings:
                 errors.append(f"{name} 必须为正整数")
         if self.recursion_limit < 50:
             errors.append("recursion_limit 必须 >= 50")
+        if self.reviewer_strategy not in ("full", "targeted"):
+            errors.append("REVIEWER_STRATEGY 只允许 full/targeted")
         if self.submit_mode not in ("push_commit", "new_pr"):
             errors.append("SUBMIT_MODE 只允许 push_commit/new_pr")
         if self.embedding_provider not in ("auto", "openai", "dashscope", "local"):
@@ -244,6 +252,7 @@ def load_settings(
         max_diff_bytes=_env_int("MAX_DIFF_BYTES", 2_000_000),
         max_fix_rounds=_env_int("MAX_FIX_ROUNDS", 5),
         max_review_rounds=_env_int("MAX_REVIEW_ROUNDS", 5),
+        reviewer_strategy=_env_str("REVIEWER_STRATEGY", "full").lower(),
         recursion_limit=_env_int("GRAPH_RECURSION_LIMIT", 150),
         max_job_seconds=_env_int("MAX_JOB_SECONDS", 1200),
         reject_confidence=_env_float("REJECT_CONFIDENCE", 0.85),
@@ -272,6 +281,11 @@ def load_settings(
         data_dir=data_dir or Path(_env_str("DATA_DIR", "data/jobs")),
         checkpoint_path=checkpoint_path or Path(_env_str("CHECKPOINT_PATH", "checkpoints.db")),
         reports_dir=Path(_env_str("REPORTS_DIR", "reports")),
+        observability_retention_days=_env_int("CODEGUARD_OBSERVABILITY_RETENTION_DAYS", 30),
+        langsmith_enabled=_env_bool("CODEGUARD_LANGSMITH_ENABLED", False),
+        langsmith_api_key=_env_str("LANGSMITH_API_KEY") or None,
+        langsmith_project=_env_str("LANGSMITH_PROJECT"),
+        langsmith_endpoint=_env_str("LANGSMITH_ENDPOINT", "https://api.smith.langchain.com"),
         policy_path=_env_str("POLICY_PATH", ".codeguard/policy.yml"),
     )
     values.update(overrides)

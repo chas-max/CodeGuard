@@ -35,6 +35,7 @@ from ._helpers import (
     load_state_policy,
     now_iso,
     repo_root_path,
+    reviewer_coverage_ok,
     safe_tree_hash,
     update_progress,
 )
@@ -80,7 +81,10 @@ def summary_and_submit_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
         and ctx.github is not None
     )
 
-    if can_submit_fix and getattr(ctx.cfg, "push_fixes", True):
+    if (
+        can_submit_fix and getattr(ctx.cfg, "push_fixes", True)
+        and reviewer_coverage_ok(state)
+    ):
         use_new_pr = bool(state.get("is_fork")) or getattr(ctx.cfg, "submit_mode", "push_commit") == "new_pr"
         repo = str(state.get("repo") or "")
         pr_num = int(state.get("pr_number") or 0)
@@ -263,6 +267,10 @@ def merge_gate_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
         blocking_open=len(blocking_open),
     )
 
+    coverage_missing = not reviewer_coverage_ok(state)
+    if coverage_missing:
+        blockers.append("当前候选树的必审覆盖不足，需重新审查")
+
     if state.get("candidate") == "fix":
         qa_verdict = str((state.get("qa_report") or {}).get("verdict") or "")
         if qa_verdict != "pass":
@@ -286,6 +294,7 @@ def merge_gate_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
     new_pr_submitted = (state.get("review_summary") or {}).get("submitted_mode") == "new_pr"
     has_hard_defect = bool(
         blocking_open
+        or coverage_missing
         or (validation is None or validation.status.value != "passed")
         or (state.get("candidate") == "fix" and (state.get("qa_report") or {}).get("verdict") != "pass")
         or new_pr_submitted
@@ -293,7 +302,7 @@ def merge_gate_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
     requires_human = (not has_hard_defect) and any("人工" in b or "MERGE_MODE" in b for b in blockers)
 
     if blockers:
-        if new_pr_submitted or state.get("escalation_reason") or requires_human:
+        if coverage_missing or new_pr_submitted or state.get("escalation_reason") or requires_human:
             outcome = Outcome.blocked_human
         else:
             outcome = Outcome.changes_requested
@@ -380,6 +389,12 @@ def merge_node(state: ReviewState, ctx: Any) -> dict[str, Any]:
     """Node 8c：二次校验审批与哈希一致性后执行 Merge，随后流向记忆持久化收尾。"""
     job_id = state.get("job_id", "")
     update_progress(ctx, job_id, "Node 8: 正在执行 GitHub Merge...", 96)
+    if not reviewer_coverage_ok(state):
+        return {
+            "status": "failed",
+            "outcome": Outcome.blocked_human.value,
+            "error": "当前候选树的必审覆盖不足，需重新审查",
+        }
     if state.get("dry_run"):
         return {
             "status": "done",
@@ -524,6 +539,8 @@ def _job_record(state: ReviewState, outcome: str, message: str) -> dict[str, Any
         "approvers": [item.get("approver", "") for item in approvals],
         "approval_latency_sec": latency,
         "review_rounds": int(state.get("review_round", 0)),
+        "reviewer_strategy": state.get("reviewer_strategy", "full"),
+        "reviewer_rounds": state.get("reviewer_rounds") or [],
         "fix_rounds": int(state.get("fix_round", 0)),
         "review_round_mode": state.get("review_round_mode", "full"),
         "escalation_reason": state.get("escalation_reason", ""),

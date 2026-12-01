@@ -89,15 +89,30 @@ def base_root_path(state: ReviewState) -> Path:
     return Path(state.get("base_root") or state.get("repo_root", ""))
 
 
-def safe_tree_hash(state: ReviewState) -> str:
+def safe_tree_hash(state: ReviewState, *, exact: bool = False) -> str:
     try:
-        return tree_hash(repo_root_path(state))
+        return tree_hash(repo_root_path(state), ignore_dirs={".git"} if exact else None)
     except Exception:  # noqa: BLE001
         return ""
 
 
 def changed_paths_from_state(state: ReviewState) -> list[str]:
     return [f.get("path", "") for f in state.get("changed_files", []) if f.get("path")]
+
+
+def reviewer_coverage_ok(state: ReviewState) -> bool:
+    """Check that required reviewers covered the exact merge candidate."""
+    if state.get("reviewer_strategy") != "targeted":
+        return True
+    candidate_hash = safe_tree_hash(state, exact=True)
+    coverage = state.get("reviewer_coverage") or {}
+    plan = state.get("reviewer_plan") or {}
+    required = plan.get("required")
+    return bool(
+        candidate_hash and required is not None
+        and coverage.get("tree_hash") == candidate_hash and coverage.get("status") == "complete"
+        and set(required) <= set(coverage.get("completed") or [])
+    )
 
 
 def tier_from_state(state: ReviewState) -> str:

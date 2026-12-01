@@ -169,6 +169,8 @@ def test_trace_from_real_checkpoints(tmp_path: Path):
     assert nodes_seen[0] == "prepare_context"
     assert "pr_reader" in nodes_seen
     assert "dispatch_reviewers" in nodes_seen
+    dispatched = [step for step in steps if step["node"] == "dispatch_reviewers"]
+    assert dispatched[0]["summary"].startswith("第 1 轮")
     for reviewer_node in ("review_logic", "review_security", "review_architecture", "review_tests"):
         assert reviewer_node in nodes_seen
     assert "synthesize_findings" in nodes_seen

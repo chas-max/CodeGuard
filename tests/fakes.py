@@ -24,11 +24,19 @@ class FakeLLM:
     def __init__(self, responses: list[str]):
         self._queue = deque(responses)
         self.prompts: list[str] = []
+        self.messages_history: list[list] = []
+
+    def _record_messages(self, messages) -> str:
+        msg_list = list(messages)
+        self.messages_history.append(msg_list)
+        joined = "\n\n".join(str(getattr(m, "content", m)) for m in msg_list)
+        self.prompts.append(joined)
+        return joined
 
     def invoke(self, messages):
-        self.prompts.append(messages[0].content)
+        joined = self._record_messages(messages)
         if not self._queue:
-            raise RuntimeError(f"FakeLLM 队列耗尽: {messages[0].content[:80]!r}")
+            raise RuntimeError(f"FakeLLM 队列耗尽: {joined[:80]!r}")
         return FakeResponse(self._queue.popleft())
 
 
@@ -48,9 +56,9 @@ class RepeatingLLM(FakeLLM):
     """
 
     def invoke(self, messages):
-        self.prompts.append(messages[0].content)
+        joined = self._record_messages(messages)
         if not self._queue:
-            raise RuntimeError(f"RepeatingLLM 没有配置响应: {messages[0].content[:80]!r}")
+            raise RuntimeError(f"RepeatingLLM 没有配置响应: {joined[:80]!r}")
         if len(self._queue) > 1:
             return FakeResponse(self._queue.popleft())
         return FakeResponse(self._queue[0])

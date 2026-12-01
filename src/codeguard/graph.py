@@ -64,9 +64,18 @@ def build_graph(nodes: ReviewNodes, checkpointer=None):
         },
     )
 
-    # 并行扇出（dispatch_reviewers -> 4 路审查）与扇入（4 路审查 -> synthesize_findings）
+    def select_reviewers(state: ReviewState) -> list[str]:
+        if state.get("reviewer_strategy") != "targeted":
+            return list(REVIEWER_BRANCH_NODES)
+        selected = (state.get("reviewer_plan") or {}).get("selection") or {}
+        return [role for role in REVIEWER_BRANCH_NODES if role in selected] or ["synthesize_findings"]
+
+    g.add_conditional_edges(
+        "dispatch_reviewers",
+        select_reviewers,
+        [*REVIEWER_BRANCH_NODES, "synthesize_findings"],
+    )
     for branch in REVIEWER_BRANCH_NODES:
-        g.add_edge("dispatch_reviewers", branch)
         g.add_edge(branch, "synthesize_findings")
 
     g.add_conditional_edges(

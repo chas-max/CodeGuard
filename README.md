@@ -84,6 +84,30 @@ python -m codeguard stats --dir reports/jobs --out reports/metrics
 python -m codeguard incidents sync --repo owner/name --sha <merge-sha> --fixture
 ```
 
+## 工作流与执行日志
+
+打开控制台的任务详情查看实际执行图。点击节点会筛选对应日志，切换执行批次可单独查看首次运行和审批恢复。历史与实时日志共用 SQLite 记录，SSE 断线后按事件 ID 续传。旧任务仍可从检查点查看轨迹。
+
+- 默认保留最近 30 天内的运行记录，存储文件为 `DATA_DIR/observability.db`。可用 `CODEGUARD_OBSERVABILITY_RETENTION_DAYS` 调整，清理独立于检查点和报告。
+- 只读接口包括 `GET /api/jobs/{id}/workflow`、`GET /api/jobs/{id}/events` 和 `GET /api/jobs/{id}/events/stream`。日志列表支持 `node`、`level`、`run_id`、`limit` 和 `before`，返回的 `high_watermark` 可作为流的 `after` 游标。
+- LangSmith 默认为关闭。为各环境配置独立的 `LANGSMITH_PROJECT` 和服务端 `LANGSMITH_API_KEY` 后，可将 `CODEGUARD_LANGSMITH_ENABLED` 设为 `true`。每次执行或审批恢复结束后，后台上报节点指标，成功的批次会显示 LangSmith 链接。新日志和上报数据仅包含结构化运行信息，上报失败时本地日志仍可查看。
+- 探测云端接入时，先在测试环境用合成 PR 跑一次启动与审批恢复，并核对 LangSmith 中的批次关联和元数据。
+
+## Reviewer 定向审查与影子对照
+
+`REVIEWER_STRATEGY` 默认为 `full`。使用 `targeted` 时，执行相关和无法分类的变更始终由逻辑、安全并行审查。项目规范根据 base 条款启动，测试根据断言变化、测试守卫和覆盖证据启动。高风险变更使用四路。候选树变化后重新审查受影响范围，覆盖不足会阻止自动合并。
+
+任务详情显示定向策略的每轮角色、选择原因、调用次数、输入与输出 Token、合并条目和重复条目。供应商缺少用量时显示为未知。综合结果保留经核验的 base 条款引用和可独立验收的回归项。
+
+用同一配置对固定的真实 PR base 与 head 做影子对照。运行使用隔离目录和 dry-run，模型可读取评审需要的代码，GitHub 写入被隔离。
+
+```powershell
+python -m eval.reviewer_strategy run --inputs data/validation/verification-inputs.json --out data/reviewer-shadow --real-models
+python -m eval.reviewer_strategy compare --full <full-observations> --targeted <targeted-observations> --gold <human-reviewed-roots.json> --out data/reviewer-shadow/comparison.json
+```
+
+输入清单和同目录的检查点与冻结检出必须来自同一次真实 PR 验证。`compare` 使用人工确认的根因和对应发现 ID 校对召回，只有覆盖和用量完整的普通 PR 配对才纳入节省率。严重问题召回和 25% Token 降幅均达标后，再切换默认策略。
+
 ## 评测平台（bench）
 
 在旧五维 scorecard 之上新增六维功能评分（`eval/bench/`），默认离线可跑；

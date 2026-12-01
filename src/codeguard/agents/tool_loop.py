@@ -291,6 +291,7 @@ def run_tool_loop(
     max_cost_cny: float = 0.0,
     protocol: str | None = None,
     tier: str = "T1",
+    usage_sink: list[dict] | None = None,
 ) -> tuple[T, list[dict], list[dict]]:
     """执行多轮工具循环；返回 `(最终 model, 成本事件, 工具审计事件)`。"""
     del temperature  # 温度由 ctx.llm(role) 的角色配置决定，保持与 call_json 一致
@@ -305,7 +306,7 @@ def run_tool_loop(
 
     observations: deque[str] = deque(maxlen=MAX_HISTORY_ITEMS)
     native_history: list[Any] = []
-    costs: list[dict] = []
+    costs = usage_sink if usage_sink is not None else []
     events: list[dict] = []
     tool_calls = 0
     max_steps = max(1, limits.max_steps)

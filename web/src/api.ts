@@ -1,6 +1,6 @@
 /** 后端 API 封装。开发态由 vite proxy 转发，生产态与 FastAPI 同源。 */
 import type {
-  ConsoleConfig, GithubAppStatus, JobSummary, McpStatusResponse, PullsResponse, ReposResponse,
+  ConsoleConfig, JobEventPage, WorkflowView, GithubAppStatus, JobSummary, McpStatusResponse, PullsResponse, ReposResponse,
   Snapshot, TraceResponse, Watcher,
 } from "./types";
 
@@ -27,7 +27,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!resp.ok) {
-    const detail = payload && typeof payload === "object" ? payload.detail : payload;
+    const detail = payload && typeof payload === "object" ? payload.error?.message || payload.detail : payload;
     throw new ApiError(
       typeof detail === "string" ? detail : `请求失败（HTTP ${resp.status}）`,
       resp.status,
@@ -37,6 +37,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  workflow: (jobId: string) =>
+    request<{ data: WorkflowView }>(`/api/jobs/${encodeURIComponent(jobId)}/workflow`).then((body) => body.data),
+  jobEvents: (jobId: string, filters: { node: string; level: string; runId: string }, before?: number) => {
+    const query = new URLSearchParams();
+    if (filters.node) query.set("node", filters.node);
+    if (filters.level) query.set("level", filters.level);
+    if (filters.runId) query.set("run_id", filters.runId);
+    if (before !== undefined) query.set("before", String(before));
+    return request<{ data: JobEventPage }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/events?${query}`,
+    ).then((body) => body.data);
+  },
   config: () => request<ConsoleConfig>("/api/config"),
   mcpStatus: (probe = false) => request<McpStatusResponse>(`/api/mcp/status${probe ? "?probe=1" : ""}`),
   health: () => request<Record<string, any>>("/api/health"),

@@ -9,6 +9,7 @@ import time
 from typing import Any, TypeVar
 
 from langchain_core.messages import AIMessage, HumanMessage
+from langsmith import tracing_context
 from pydantic import BaseModel
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
@@ -18,9 +19,11 @@ from ..llm import (
     parse_dsml_tool_action,
     parse_json_loose,
     parse_xml_tool_action,
+    role_model,
     track_usage,
 )
 from ..tools.spec import ToolBox, ToolLimits, ToolSpec
+from ..models_v2 import REVIEWER_ROLES
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -135,10 +138,11 @@ def stream_llm_response(
 
     def _worker() -> None:
         try:
-            for chunk in llm.stream(messages):
-                if cancel.is_set():
-                    break
-                q.put(("chunk", chunk))
+            with tracing_context(enabled=False, parent=False):
+                for chunk in llm.stream(messages):
+                    if cancel.is_set():
+                        break
+                    q.put(("chunk", chunk))
             q.put(("done", None))
         except Exception as exc:  # noqa: BLE001
             q.put(("err", exc))
@@ -222,7 +226,8 @@ def _call_candidate(
                     idle_timeout=idle_timeout,
                     hard_timeout=hard_timeout,
                 )
-            return llm.invoke(messages)
+            with tracing_context(enabled=False, parent=False):
+                return llm.invoke(messages)
         except (LLMTimeoutError, NonRetryableError):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -429,6 +434,8 @@ def _collect_usage(response: Any, role: str, costs: list[dict]) -> None:
     event = track_usage(response, role)
     if event:
         costs.append(event.to_dict())
+    elif role in REVIEWER_ROLES:
+        costs.append({"model": role_model(role)[1], "input_tokens": None, "output_tokens": None, "cost_cny": 0.0})
 
 
 def _parse_payload(role: str, content: str) -> dict:
@@ -459,12 +466,13 @@ def call_json(
     temperature: float = 0.2,
     tier: str = "T1",
     phase: str = "default",
+    usage_sink: list[dict] | None = None,
 ) -> tuple[T, list[dict]]:
     """调用 LLM 并把 JSON 响应校验为 model_cls；返回 (model, cost_events)。"""
     del temperature  # 温度由 role/profile 配置统一管理
     messages = list(prompt) if isinstance(prompt, list) else [HumanMessage(content=prompt)]
     response = _invoke(ctx, role, messages, tier=tier, phase=phase)
-    costs: list[dict] = []
+    costs = usage_sink if usage_sink is not None else []
     _collect_usage(response, role, costs)
     payload = _parse_payload(role, getattr(response, "content", "") or "")
     return _validate_payload(role, payload, model_cls), costs
@@ -482,6 +490,7 @@ def call_json_with_tools(
     max_cost_cny: float = 0.0,
     protocol: str | None = None,
     tier: str = "T1",
+    usage_sink: list[dict] | None = None,
 ) -> tuple[T, list[dict], list[dict]]:
     """带工具的多轮调用；工具不可用时等价于 call_json（行为与改造前一致）。
 
@@ -489,7 +498,9 @@ def call_json_with_tools(
     """
     usable = tools is not None and bool(tools.specs())
     if not usable:
-        model, costs = call_json(ctx, role, prompt, model_cls, temperature=temperature, tier=tier)
+        model, costs = call_json(
+            ctx, role, prompt, model_cls, temperature=temperature, tier=tier, usage_sink=usage_sink,
+        )
         return model, costs, []
 
     from .tool_loop import run_tool_loop
@@ -507,6 +518,7 @@ def call_json_with_tools(
         max_cost_cny=max_cost_cny,
         protocol=eff_protocol,
         tier=tier,
+        usage_sink=usage_sink,
     )
 
 

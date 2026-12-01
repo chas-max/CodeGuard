@@ -145,6 +145,18 @@ export interface PullsResponse {
   fetched_at: string;
 }
 
+export interface RuleReference {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface RegressionTestReference {
+  path: string;
+  line: number;
+  evidence: string;
+}
+
 export interface Finding {
   id: string;
   source: string;
@@ -162,6 +174,28 @@ export interface Finding {
   confidence?: number;
   demoted_by?: string;
   group?: string;
+  rule_ref?: RuleReference | null;
+  regression_tests?: RegressionTestReference[];
+}
+
+export interface ReviewerRoleDiagnostic {
+  status?: "complete" | "incomplete" | "skipped";
+  reason?: string;
+  required?: boolean;
+  calls?: number;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+}
+
+export interface ReviewerRoundDiagnostic {
+  round: number;
+  mode?: string;
+  tree_hash?: string;
+  strategy: "full" | "targeted";
+  roles?: Record<string, ReviewerRoleDiagnostic>;
+  unique_roots?: number;
+  duplicates?: number;
+  redundant?: number;
 }
 
 export interface TraceStep {
@@ -238,6 +272,8 @@ export interface ReviewValues {
   review_decision: Record<string, any> | null;
   review_round: number;
   review_round_mode: string;
+  reviewer_strategy?: "full" | "targeted";
+  reviewer_rounds?: ReviewerRoundDiagnostic[];
   fix_round: number;
   fix_patch: string;
   fix_files: string[];
@@ -323,4 +359,73 @@ export interface StreamEvent {
   type: string;
   at: number;
   data: Record<string, any>;
+}
+export interface WorkflowTopology {
+  nodes: { id: string }[];
+  edges: WorkflowEdge[];
+}
+
+export interface WorkflowEdge {
+  source: string;
+  target: string;
+  conditional: boolean;
+}
+
+export type AttemptStatus = "running" | "completed" | "failed" | "paused";
+export type RunStatus = AttemptStatus | "incomplete";
+
+export interface WorkflowAttempt {
+  task_id: string;
+  node: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number | null;
+  status: AttemptStatus;
+}
+
+export interface WorkflowRun {
+  run_id: string;
+  version: string;
+  started_at: string;
+  ended_at: string | null;
+  trigger: "start" | "resume";
+  status: RunStatus;
+  trace_url: string | null;
+  trace_status: "pending" | "ready" | "unavailable" | null;
+  attempts: WorkflowAttempt[];
+  taken_edges: WorkflowEdge[];
+}
+
+type JournalAvailability = "recorded" | "history_only";
+
+export interface WorkflowView {
+  availability: JournalAvailability;
+  graphs: Record<string, WorkflowTopology>;
+  runs: WorkflowRun[];
+}
+
+export interface JobEvent {
+  id: number;
+  at: string;
+  kind: string;
+  level: "info" | "error";
+  node: string | null;
+  run_id: string;
+  task_id: string | null;
+  data: {
+    duration_ms?: number;
+    error_category?: string;
+    sandbox_status?: string;
+    source?: string;
+    target?: string;
+    models?: { model: string; input_tokens: number | null; output_tokens: number | null }[];
+    tools?: { tool: string; status: string; duration_ms: number | null }[];
+  };
+}
+
+export interface JobEventPage {
+  availability: JournalAvailability;
+  events: JobEvent[];
+  high_watermark: number;
+  next_before: number | null;
 }

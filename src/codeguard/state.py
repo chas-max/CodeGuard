@@ -134,6 +134,11 @@ class ReviewState(TypedDict, total=False):
     review_decision: Optional[dict]
     review_round: int
     review_round_mode: str
+    reviewer_strategy: str
+    reviewer_plan: dict
+    reviewer_coverage: dict
+    reviewer_full_review_done: bool
+    reviewer_rounds: Annotated[list[dict], append_bounded]
     escalation_reason: str
 
     # Coder 修复 & QA Checker 防偏航监督
@@ -245,6 +250,8 @@ def initial_state(pr: PullRequestContext | dict, job_id: str, **overrides) -> Re
         "review_decision": None,
         "review_round": 0,
         "review_round_mode": "full",
+        "reviewer_strategy": "full",
+        "reviewer_rounds": [],
         "escalation_reason": "",
         "fix_directive": None,
         "fix_result": None,

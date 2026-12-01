@@ -230,6 +230,9 @@ class Finding(BaseModel):
     group: str = ""
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
     reported_by: list[str] = Field(default_factory=list)
+    root_cause: dict[str, str] | None = None
+    rule_ref: dict[str, Any] | None = None
+    regression_tests: list[dict[str, Any]] = Field(default_factory=list)
 
     @field_validator("path")
     @classmethod

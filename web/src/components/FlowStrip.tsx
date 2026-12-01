@@ -30,13 +30,14 @@ function shortDuration(ms: number | null | undefined): string {
 }
 
 export function FlowStrip({
-  steps, current, interrupt, done, failed, selected, onSelect,
+  steps, current, interrupt, done, failed, targetedReview, selected, onSelect,
 }: {
   steps: TraceStep[];
   current: string;
   interrupt: boolean;
   done: boolean;
   failed: boolean;
+  targetedReview?: boolean;
   selected: string;
   onSelect: (node: string) => void;
 }) {
@@ -75,6 +76,7 @@ export function FlowStrip({
         {CHAIN.map((item, index) => {
           const state = stateOf(item.node);
           const step = byNode.get(item.node);
+          const label = targetedReview && item.node === "dispatch_reviewers" ? "定向评审" : item.label;
           const isParallelActive =
             item.node === "dispatch_reviewers" && PARALLEL_REVIEWERS.includes(selected);
           return (
@@ -89,9 +91,9 @@ export function FlowStrip({
                     : undefined
                 }
                 onClick={() => onSelect(item.node)}
-                title={step?.summary || item.label}
+                title={step?.summary || label}
               >
-                <span className="fn-label">{item.label}</span>
+                <span className="fn-label">{label}</span>
                 <span className="fn-meta">
                   {state === "waiting" ? "待介入" : state === "active" ? "进行中" : shortDuration(step?.duration_ms)}
                 </span>
@@ -107,7 +109,9 @@ export function FlowStrip({
               className={`flow-node ${selected === "coder_agent" ? "active" : "done"}`}
               style={{ borderStyle: "dashed", minWidth: 78 }}
               onClick={() => onSelect("coder_agent")}
-              title="coder_agent 修复后经 qa_checker 与 verify_gate 再回流 4 路增量复审"
+              title={targetedReview
+                ? "coder_agent 修复后经 qa_checker 与 verify_gate 再回流定向复审"
+                : "coder_agent 修复后经 qa_checker 与 verify_gate 再回流 4 路增量复审"}
             >
               <span className="fn-label">修复 ×{coderSteps.length}</span>
               <span className="fn-meta">{shortDuration(coderSteps[coderSteps.length - 1]?.duration_ms)}</span>

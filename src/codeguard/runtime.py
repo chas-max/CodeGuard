@@ -3,18 +3,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import sqlite3
 import threading
+from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
 
 from langgraph.types import Command
+from langsmith import tracing_context
 
 from .config import Settings
 from .github.app_auth import CredentialStore, GitHubAppAuth
 from .github.client import GitHubClient
 from .graph import build_graph, make_checkpointer
-from .models import PullRequestContext
+from .job_journal import JobJournal
+from .langsmith_export import LangSmithExporter
+from .models import Outcome, PullRequestContext
+from .run_observer import RunObserver
 from .nodes import ReviewNodes
 from .state import ReviewState, initial_state
+
+
+logger = logging.getLogger(__name__)
 
 
 class CodeGuardRuntime:
@@ -41,6 +51,14 @@ class CodeGuardRuntime:
             self.nodes.github = self._build_github_client()
         self.nodes.rt = self
         self.graph = build_graph(self.nodes, checkpointer=self.checkpointer)
+        self.journal = JobJournal(Path(cfg.data_dir) / "observability.db", cfg.observability_retention_days)
+        try:
+            self.journal.initialize()
+            self.journal.prune_if_due()
+        except (OSError, sqlite3.Error):
+            logger.warning("Job telemetry store is unavailable")
+        self.langsmith = LangSmithExporter.configured(self.journal, cfg)
+        self.active_observation_runs: set[str] = set()
         self.progress: dict[str, dict] = {}
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         self._lock = threading.Lock()
@@ -157,24 +175,55 @@ class CodeGuardRuntime:
     # ── 生命周期 ──
 
     def start(self, pr: PullRequestContext, job_id: str, **overrides) -> dict:
-        try:
-            self.graph.invoke(initial_state(pr, job_id, **overrides), self._config(job_id))
-        except Exception as exc:  # noqa: BLE001
-            self._record_crash(job_id, exc)
-            raise
-        snap = self.snapshot(job_id)
-        self._emit_terminal(job_id, snap)
-        return snap
+        overrides.setdefault("reviewer_strategy", self.cfg.reviewer_strategy)
+        return self._execute(job_id, initial_state(pr, job_id, **overrides), resumed=False)
 
     def resume(self, job_id: str, value: Any) -> dict:
+        return self._execute(job_id, Command(resume=value), resumed=True)
+
+    def _execute(self, job_id: str, graph_input: ReviewState | Command, *, resumed: bool) -> dict:
+        observer = RunObserver(self.journal, job_id, resumed=resumed)
+        self.active_observation_runs.add(observer.run_id)
+        observer.begin(self.graph)
         try:
-            self.graph.invoke(Command(resume=value), self._config(job_id))
-        except Exception as exc:  # noqa: BLE001
+            with tracing_context(enabled=False, parent=False):
+                parts = self.graph.stream(
+                    graph_input, self._config(job_id), stream_mode=["tasks", "checkpoints"], version="v2",
+                )
+                for part in parts:
+                    observer.consume(part)
+            snap = self.snapshot(job_id)
+        except Exception as exc:
+            self._finish_observation(observer, "failed", error=exc)
             self._record_crash(job_id, exc)
             raise
-        snap = self.snapshot(job_id)
-        self._emit_terminal(job_id, snap)
-        return snap
+        else:
+            values = snap["values"]
+            if snap["interrupt"]:
+                status = "paused"
+            elif values.get("outcome") in (None, "", Outcome.infra_failed.value, Outcome.failed.value):
+                status = "failed"
+            elif values.get("status") == "failed":
+                status = "failed"
+            else:
+                status = "completed"
+            self._finish_observation(observer, status)
+            self._emit_terminal(job_id, snap)
+            return snap
+        finally:
+            self.active_observation_runs.discard(observer.run_id)
+
+    def _finish_observation(
+        self, observer: RunObserver, status: str, *, error: Exception | None = None,
+    ) -> None:
+        exporter = self.langsmith
+        if exporter and observer.enabled and exporter.reserve(observer.run_id):
+            if observer.finish(status, error=error, trace_pending=True):
+                exporter.submit(observer.run_id)
+            else:
+                exporter.discard(observer.run_id)
+        else:
+            observer.finish(status, error=error)
 
     def _record_crash(self, job_id: str, err: Exception):
         self.progress[job_id] = {"status_text": f"执行异常: {err}", "percentage": 100}

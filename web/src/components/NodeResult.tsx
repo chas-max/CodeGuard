@@ -1,4 +1,5 @@
 import type { Finding, ReviewValues } from "../types";
+import { ReviewerStatus, targetedReviewerLabel } from "./ReviewerDiagnostics";
 import { DiffBlock, Empty, JsonBlock, KeyValue, Pill, SeverityPill, SubCard } from "./ui";
 
 function asArray(value: unknown): any[] {
@@ -11,7 +12,11 @@ function bool(value: unknown): string {
   return "—";
 }
 
-export function FindingsList({ findings, dense }: { findings: Finding[]; dense?: boolean }) {
+export function FindingsList({ findings, dense, showReferences }: {
+  findings: Finding[];
+  dense?: boolean;
+  showReferences?: boolean;
+}) {
   if (!findings.length) return <Empty title="没有 finding" hint="该阶段未发现问题" />;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -31,12 +36,46 @@ export function FindingsList({ findings, dense }: { findings: Finding[]; dense?:
           </div>
           <div className="msg">{finding.message}</div>
           {!dense && finding.evidence ? <div className="evidence">{finding.evidence}</div> : null}
+          {showReferences ? <FindingReferences finding={finding} /> : null}
           {!dense && finding.suggestion ? (
             <div style={{ fontSize: 12, color: "var(--muted)" }}>建议：{finding.suggestion}</div>
           ) : null}
         </div>
       ))}
     </div>
+  );
+}
+
+function FindingReferences({ finding }: { finding: Finding }) {
+  const rule = finding.rule_ref;
+  const tests = finding.regression_tests?.filter((reference) => reference?.path);
+  return (
+    <>
+      {rule?.path ? (
+        <dl className="finding-references">
+          <dt>规则出处</dt>
+          <dd>
+            <code>{rule.path}{rule.line ? `:${rule.line}` : ""}</code>
+            {rule.text ? <div>{rule.text}</div> : null}
+          </dd>
+        </dl>
+      ) : null}
+      {tests?.length ? (
+        <dl className="finding-references">
+          <dt>回归测试</dt>
+          <dd>
+            <ul>
+              {tests.map((reference, index) => (
+                <li key={`${reference.path}:${reference.line}:${index}`}>
+                  <code>{reference.path}{reference.line ? `:${reference.line}` : ""}</code>
+                  {reference.evidence ? <div>{reference.evidence}</div> : null}
+                </li>
+              ))}
+            </ul>
+          </dd>
+        </dl>
+      ) : null}
+    </>
   );
 }
 
@@ -164,24 +203,36 @@ export function NodeResult({ node, values }: { node: string; values: ReviewValue
 
   if (node === "dispatch_reviewers" || node.startsWith("review_")) {
     const outputs = values.reviewer_outputs || {};
-    const targetRoles = node === "dispatch_reviewers" ? Object.keys(outputs) : [node];
+    const targeted = values.reviewer_strategy === "targeted";
+    const diagnostics = targeted
+      ? values.reviewer_rounds?.find((round) => round.round === values.review_round)?.roles
+      : undefined;
+    const targetRoles = node === "dispatch_reviewers"
+      ? Object.keys({ ...diagnostics, ...outputs })
+      : [node];
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         {targetRoles.length ? targetRoles.map((roleKey) => {
           const out = outputs[roleKey] || {};
+          const status = diagnostics?.[roleKey]?.status;
+          const roleFindings = asArray(out.findings) as Finding[];
           return (
             <SubCard
               key={roleKey}
-              title={roleKey}
-              extra={<Pill tone={out.needs_modification ? "warn" : "ok"}>{out.needs_modification ? "需修改" : "通过"}</Pill>}
+              title={targeted ? targetedReviewerLabel(roleKey) : roleKey}
+              extra={targeted
+                ? <ReviewerStatus status={status} pending="等待汇总" />
+                : <Pill tone={out.needs_modification ? "warn" : "ok"}>{out.needs_modification ? "需修改" : "通过"}</Pill>}
             >
-              <KeyValue
-                items={[
+              {!targeted || (outputs[roleKey] && status !== "skipped") ? (
+                <KeyValue items={[
                   ["置信度", String(out.confidence ?? "—")],
                   ["摘要", out.summary || "—"],
-                ]}
-              />
-              <FindingsList findings={asArray(out.findings) as Finding[]} />
+                ]} />
+              ) : null}
+              {!targeted || status === "complete" || (roleFindings.length > 0 && status !== "skipped") ? (
+                <FindingsList findings={roleFindings} />
+              ) : null}
             </SubCard>
           );
         }) : <Empty title="等待审查视角产出" />}
@@ -208,7 +259,7 @@ export function NodeResult({ node, values }: { node: string; values: ReviewValue
           />
         </SubCard>
         <SubCard title="综合问题列表">
-          <FindingsList findings={findings} />
+          <FindingsList findings={findings} showReferences={values.reviewer_strategy === "targeted"} />
         </SubCard>
       </div>
     );
@@ -533,7 +584,7 @@ export function NodeResult({ node, values }: { node: string; values: ReviewValue
         </SubCard>
         {openBlocking.length ? (
           <SubCard title="阻塞项">
-            <FindingsList findings={openBlocking} />
+            <FindingsList findings={openBlocking} showReferences={values.reviewer_strategy === "targeted"} />
           </SubCard>
         ) : null}
       </div>

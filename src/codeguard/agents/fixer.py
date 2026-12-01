@@ -10,7 +10,7 @@ from ..engine.diff import patch_paths, tree_hash, unified_diff, worktree_diff
 from ..engine.patch import preserves_existing_tests, validate_fix_patch
 from ..engine.repo_map import is_test_path
 from ..models import FixDirective, FixExecutionResult, FixProposal
-from ..prompts.fixer import coder_prompt, fixer_prompt
+from ..prompts.fixer import coder_messages, fixer_messages
 from ..prompts.tools import tool_protocol_block
 from ..tools.base import normalize_rel, safe_resolve
 from ..tools.edit_tools import FORBIDDEN_PREFIXES
@@ -153,7 +153,7 @@ def run_coder_agent(
     )
     limits = limits or ToolLimits()
     tools_block = tool_protocol_block(tools.specs(), limits) if tools else ""
-    prompt = coder_prompt(
+    messages = coder_messages(
         fix_directive=directive.model_dump(mode="json"),
         pr_brief=pr_brief,
         diff_text=diff_text,
@@ -167,7 +167,7 @@ def run_coder_agent(
     payload, costs, events = call_json_with_tools(
         ctx,
         "coder",
-        prompt,
+        messages,
         _CoderPayload,
         tools=tools,
         limits=limits,
@@ -246,7 +246,7 @@ def propose_fix(
     allowed_files: list[str],
     round_no: int,
 ) -> tuple[FixProposal, list[dict]]:
-    prompt = fixer_prompt(
+    messages = fixer_messages(
         diff_text=diff_text,
         findings=findings,
         validation_logs=validation_logs,
@@ -254,7 +254,7 @@ def propose_fix(
         allowed_files=allowed_files,
         round_no=round_no,
     )
-    payload, costs = call_json(ctx, "fixer", prompt, _CoderPayload, temperature=0.1)
+    payload, costs = call_json(ctx, "fixer", messages, _CoderPayload, temperature=0.1)
     return _proposal(payload, round_no), costs
 
 
@@ -272,7 +272,7 @@ def propose_fix_with_tools(
 ) -> tuple[FixProposal, list[dict], list[dict]]:
     limits = limits or ToolLimits()
     tools_block = tool_protocol_block(tools.specs(), limits) if tools else ""
-    prompt = fixer_prompt(
+    messages = fixer_messages(
         diff_text=diff_text,
         findings=findings,
         validation_logs=validation_logs,
@@ -282,7 +282,7 @@ def propose_fix_with_tools(
         tools_block=tools_block,
     )
     payload, costs, events = call_json_with_tools(
-        ctx, "fixer", prompt, _CoderPayload,
+        ctx, "fixer", messages, _CoderPayload,
         tools=tools, limits=limits, temperature=0.1,
     )
     return _proposal(payload, round_no), costs, events

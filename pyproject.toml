@@ -4,7 +4,8 @@ version = "0.3.0"
 description = "GitHub PR 问题判定、混合检测、修复与合并的 LangGraph 多 Agent 系统"
 requires-python = ">=3.11"
 dependencies = [
-    "langgraph>=1.0",
+    "langgraph>=1.2.21,<2",
+    "langsmith>=0.14.17,<1",
     "langgraph-checkpoint-sqlite>=2.0.12,<4",
     "langchain-openai>=0.2,<3",
     "langchain-core>=0.3,<2",

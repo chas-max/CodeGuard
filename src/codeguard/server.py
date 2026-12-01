@@ -25,6 +25,7 @@ from .errors import ConfigError, GitHubError
 from .github.app_api import AppAPI
 from .github.webhook import is_supported_action, verify_signature
 from .models import FileChange, PullRequestContext
+from .observability_api import make_observability_router
 from .runtime import CodeGuardRuntime
 
 logger = logging.getLogger("codeguard.server")
@@ -55,6 +56,8 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         await console_api.shutdown()
+        if rt is not None and rt.langsmith is not None:
+            rt.langsmith.close()
 
 
 app = FastAPI(title="CodeGuard PR Review API", lifespan=lifespan)
@@ -359,7 +362,7 @@ async def start_review(req: ReviewRequest):
         }
     else:
         pr = _pr_from_github(req.repo, req.pr_number)
-        overrides = {}
+        overrides = {"dry_run": req.dry_run}
     job_id = _start_job(pr, source="api", **overrides)
     return {"job_id": job_id, "snapshot": runtime.snapshot(job_id) if job_id in runtime.progress else None}
 
@@ -449,6 +452,7 @@ console_api = ConsoleAPI(
     jobs_index=_jobs_index,
 )
 app.include_router(console_api.router)
+app.include_router(make_observability_router(_require_rt, _job_exists))
 
 app_api = AppAPI(get_runtime=_require_rt, refresh_github=lambda: _require_rt().refresh_github())
 app.include_router(app_api.router)

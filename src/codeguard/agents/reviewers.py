@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..engine.synthesis import finding_fingerprint, normalize_finding_dict
 from ..models import PerspectiveReviewOutput, ReviewerMemory, ReviewerRole
-from ..prompts.reviewers import reviewer_perspective_prompt
+from ..prompts.reviewers import reviewer_perspective_messages, targeted_reviewer_messages
 from ..prompts.tools import tool_protocol_block
 from ..tools.spec import ToolBox, ToolLimits
 from .base import call_json_with_tools
@@ -25,6 +25,18 @@ class _PerspectivePayload(BaseModel):
     findings: list[dict[str, Any]] = Field(default_factory=list)
     memory_notes: list[str] = Field(default_factory=list)
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+
+
+class _TargetedPayload(_PerspectivePayload):
+    coverage_status: Literal["complete", "incomplete"] = "incomplete"
+    finding_updates: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def normalize_summary_confidence(cls, value: object) -> object:
+        if isinstance(value, str):
+            return {"low": 0.4, "medium": 0.6, "high": 0.9}.get(value.strip().lower(), value)
+        return value
 
 
 def _diff_touched_lines(diff_text: str) -> dict[str, set[int]]:
@@ -93,31 +105,34 @@ def run_perspective_review(
     tools: ToolBox | None = None,
     limits: ToolLimits | None = None,
     tier: str = "T1",
+    targeted_input: dict[str, Any] | None = None,
+    usage_sink: list[dict] | None = None,
 ) -> tuple[PerspectiveReviewOutput, list[dict], list[dict]]:
     """运行单个专业视角的 Reviewer Agent，并结合短期记忆过滤重复问题。"""
     limits = limits or ToolLimits()
     tools_block = tool_protocol_block(tools.specs(), limits) if tools else ""
-    prompt = reviewer_perspective_prompt(
-        role=role,
-        pr_brief=pr_brief,
-        diff_text=diff_text,
-        repo_context=repo_context,
-        guidance=guidance,
-        deterministic_findings=deterministic_findings,
-        memory=memory,
-        round_no=round_no,
-        round_mode=round_mode,
-        tools_block=tools_block,
-    )
+    if targeted_input is None:
+        messages = reviewer_perspective_messages(
+            role=role, pr_brief=pr_brief, diff_text=diff_text, repo_context=repo_context,
+            guidance=guidance, deterministic_findings=deterministic_findings, memory=memory,
+            round_no=round_no, round_mode=round_mode, tools_block=tools_block,
+        )
+    else:
+        messages = targeted_reviewer_messages(
+            role=role, diff_text=diff_text, repo_context=repo_context, round_mode=round_mode,
+            rules=targeted_input.get("rules") or [], known_findings=targeted_input.get("known_findings") or [],
+            tools_block=tools_block,
+        )
     payload, costs, events = call_json_with_tools(
         ctx,
         role,
-        prompt,
-        _PerspectivePayload,
+        messages,
+        _TargetedPayload if targeted_input is not None else _PerspectivePayload,
         tools=tools,
         limits=limits,
         temperature=0.1,
         tier=tier,
+        usage_sink=usage_sink,
     )
 
     touched = _diff_touched_lines(diff_text) if round_mode == "incremental" else {}
@@ -125,8 +140,11 @@ def run_perspective_review(
     for raw in payload.findings:
         if not isinstance(raw, dict):
             continue
+        if targeted_input is not None:
+            raw = {**raw, "source": "semantic", "reported_by": [role], "group": role, "id": "",
+                   "lifecycle": "open", "rule_id": "", "regression_tests": []}
         norm = normalize_finding_dict(raw, role=role)
-        if _is_suppressed_by_memory(
+        if targeted_input is None and _is_suppressed_by_memory(
             norm,
             memory=memory,
             round_mode=round_mode,
@@ -146,6 +164,11 @@ def run_perspective_review(
         findings=filtered_findings,
         memory_notes=[str(n).strip() for n in payload.memory_notes if str(n).strip()][:10],
         confidence=payload.confidence,
+        coverage_status=(
+            "incomplete" if (targeted_input or {}).get("incomplete")
+            else getattr(payload, "coverage_status", "complete")
+        ),
+        finding_updates=getattr(payload, "finding_updates", []),
     )
     return output, costs, events
 

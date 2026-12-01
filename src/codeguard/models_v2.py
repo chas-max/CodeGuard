@@ -134,6 +134,8 @@ class PerspectiveReviewOutput(BaseModel):
     findings: list[dict[str, Any]] = Field(default_factory=list)
     memory_notes: list[str] = Field(default_factory=list)
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    coverage_status: Literal["complete", "incomplete"] = "complete"
+    finding_updates: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class FixDirective(BaseModel):

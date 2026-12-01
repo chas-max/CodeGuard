@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 import tempfile
@@ -41,21 +42,27 @@ def read_text(path: Path, *, max_chars: int | None = None) -> str:
 
 def tree_hash(root: Path, *, ignore_dirs: set[str] | None = None) -> str:
     """对目录内容做稳定哈希，用于确认验证对象与审查对象一致。"""
-    ignore = ignore_dirs or IGNORE_DIRS
+    ignore = IGNORE_DIRS if ignore_dirs is None else ignore_dirs
     digest = hashlib.sha256()
     if not root.is_dir():
         return ""
     for path in sorted(root.rglob("*")):
-        if not path.is_file():
+        relative = path.relative_to(root)
+        if any(part in ignore for part in relative.parts[:-1]):
             continue
-        if any(part in ignore for part in path.parts):
+        symlink = path.is_symlink()
+        if not symlink and not path.is_file():
             continue
-        rel = path.relative_to(root).as_posix()
-        digest.update(rel.encode("utf-8"))
+        digest.update(relative.as_posix().encode("utf-8"))
         try:
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
+            if symlink:
+                digest.update(b"\0link\0")
+                content = os.fsencode(os.readlink(path))
+            else:
+                content = path.read_bytes()
+            digest.update(hashlib.sha256(content).digest())
         except OSError:
-            continue
+            return ""
     return digest.hexdigest()
 
 
@@ -152,13 +159,38 @@ def unified_diff(old: str, new: str, path: str) -> str:
     import difflib
 
     return "".join(
-        difflib.unified_diff(
+        line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+        for line in difflib.unified_diff(
             old.splitlines(keepends=True),
             new.splitlines(keepends=True),
             fromfile=f"a/{path}",
             tofile=f"b/{path}",
         )
     )
+
+
+_NEW_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def added_lines(patch: str) -> dict[str, set[int]]:
+    """Return the exact added line numbers in the new side of a unified diff."""
+    paths: dict[str, set[int]] = {}
+    path = ""
+    line_number = 0
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            path, line_number = "", 0
+        elif line.startswith("+++ b/") and not line_number:
+            path = line[6:].removesuffix("\t")
+        elif match := _NEW_HUNK.match(line):
+            line_number = int(match[1])
+        elif path and line_number and line.startswith(("+", " ")):
+            if line.startswith("+"):
+                paths.setdefault(path, set()).add(line_number)
+            line_number += 1
+        elif not line or line.startswith("--- "):
+            path, line_number = "", 0
+    return paths
 
 
 __all__ = [

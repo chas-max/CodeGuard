@@ -3,13 +3,14 @@ import { formatClock, formatDuration } from "../hooks";
 import { Empty, Pill } from "./ui";
 
 export function TraceTimeline({
-  steps, selected, onSelect, interrupt, failed,
+  steps, selected, onSelect, interrupt, failed, labelOverrides,
 }: {
   steps: TraceStep[];
   selected: string;
   onSelect: (node: string) => void;
   interrupt: boolean;
   failed: boolean;
+  labelOverrides?: Record<string, string>;
 }) {
   if (!steps.length) {
     return <Empty title="暂无执行轨迹" hint="任务刚入队，等待第一个节点产出快照" />;
@@ -38,7 +39,7 @@ export function TraceTimeline({
                 <span className="mono" style={{ fontSize: 10.5, color: "#5c687b" }}>
                   {String(step.index).padStart(2, "0")}
                 </span>
-                <span className="tl-name">{step.label}</span>
+                <span className="tl-name">{labelOverrides?.[step.node] ?? step.label}</span>
                 {running ? <Pill tone="info">运行中</Pill> : null}
                 {(step.tool_calls_count ?? 0) > 0 ? (
                   <Pill tone="info">工具 ×{step.tool_calls_count}</Pill>

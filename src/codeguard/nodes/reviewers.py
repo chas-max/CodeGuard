@@ -11,6 +11,7 @@ from ..engine.rules import RuleEngine
 from ..engine.static_scan import scan_tree
 from ..engine.synthesis import finding_fingerprint, synthesize_reviewer_outputs
 from ..engine.tests_guard import guard_tests
+from ..engine.targeted_review import build_reviewer_plan
 from ..errors import AgentError
 from ..models import (
     REVIEWER_ROLES,
@@ -91,15 +92,12 @@ def dispatch_reviewers(state: ReviewState, ctx: Any) -> dict[str, Any]:
     """分发节点：切换全量/增量模式、按需刷新修复后确定性扫描并清空当轮 reviewer_outputs。"""
     job_id = state.get("job_id", "")
     next_round = int(state.get("review_round", 0)) + 1
-    incremental = next_round > 1 and bool(state.get("fix_patch"))
+    targeted = state.get("reviewer_strategy") == "targeted"
+    incremental = next_round > 1 and bool(state.get("fix_patch")) and (
+        not targeted or bool(state.get("reviewer_full_review_done"))
+    )
     round_mode = "incremental" if incremental else "full"
     active_diff = str(state.get("fix_patch") or "") if incremental else str(state.get("diff_text") or "")
-    update_progress(
-        ctx,
-        job_id,
-        f"Node 3: 启动第 {next_round} 轮 4 视角并行审查（{round_mode}）...",
-        35,
-    )
     update: dict[str, Any] = {
         "review_round": next_round,
         "review_round_mode": round_mode,
@@ -107,13 +105,34 @@ def dispatch_reviewers(state: ReviewState, ctx: Any) -> dict[str, Any]:
         "reviewer_outputs": {"__reset__": True},
         "events": [{"event": "dispatch_reviewers", "round": next_round, "mode": round_mode, "timestamp": now_iso()}],
     }
-    if state.get("candidate") == "fix":
-        current_hash = safe_tree_hash(state)
-        prev_hash = str((state.get("deterministic_report") or {}).get("tree_hash") or "")
-        if current_hash and prev_hash != current_hash:
-            refreshed = _refresh_deterministic_report(state, ctx)
-            if refreshed is not None:
-                update["deterministic_report"] = refreshed
+    current_hash = safe_tree_hash(state) if targeted or state.get("candidate") == "fix" else ""
+    report = state.get("deterministic_report") or {}
+    if state.get("candidate") == "fix" and current_hash and report.get("tree_hash") != current_hash:
+        refreshed = _refresh_deterministic_report(state, ctx)
+        if refreshed is not None:
+            update["deterministic_report"] = report = refreshed
+    selected = len(REVIEWER_ROLES)
+    if targeted:
+        plan = build_reviewer_plan(
+            state, root=repo_root_path(state), base=base_root_path(state), policy=load_state_policy(state),
+            deterministic_report=report, tree_hash=current_hash, round_mode=round_mode, active_diff=active_diff,
+        )
+        known_findings = [
+            *(report.get("findings") or []),
+            *(item for item in state.get("findings") or [] if item.get("lifecycle", "open") == "open"
+              and (item.get("source") != "deterministic" or report.get("tree_hash") != current_hash)),
+        ]
+        known_findings = list({item.get("id") or item.get("message"): item for item in known_findings}.values())
+        plan["known_findings"] = [{
+            **{key: item.get(key) for key in ("id", "path", "line", "category", "group", "root_cause")},
+            "message": str(item.get("message") or "")[:180],
+        } for item in known_findings[:30]]
+        update["reviewer_plan"] = plan
+        update["reviewer_coverage"] = {
+            "status": "pending", "tree_hash": safe_tree_hash(state, exact=True), "completed": [],
+        }
+        selected = len(plan["selection"])
+    update_progress(ctx, job_id, f"Node 3: 第 {next_round} 轮 {selected} 路审查（{round_mode}）", 35)
     return update
 
 
@@ -123,23 +142,34 @@ def make_reviewer_node(role: ReviewerRole):
     def _node(state: ReviewState, ctx: Any) -> dict[str, Any]:
         root = repo_root_path(state)
         policy = load_state_policy(state)
-        repo_map = state.get("repo_map") or build_repo_map(root)
-        changed = changed_paths_from_state(state)
-        fix_files = list(state.get("fix_files") or [])
-        focus_paths = list(dict.fromkeys(fix_files + changed))
-        rel_files = related_files(root, repo_map, focus_paths, limit=16)
-        repo_context = read_context(root, rel_files, max_chars_per_file=4000, max_total=24000)
+        targeted_input = None
+        if state.get("reviewer_strategy") == "targeted":
+            plan = state.get("reviewer_plan") or {}
+            targeted_input = dict((plan.get("inputs") or {}).get(role) or {"incomplete": True})
+            targeted_input["known_findings"] = plan.get("known_findings") or []
+            repo_context = str(targeted_input.get("repo_context") or "")
+        else:
+            repo_map = state.get("repo_map") or build_repo_map(root)
+            changed = changed_paths_from_state(state)
+            fix_files = list(state.get("fix_files") or [])
+            focus_paths = list(dict.fromkeys(fix_files + changed))
+            rel_files = related_files(root, repo_map, focus_paths, limit=16)
+            repo_context = read_context(root, rel_files, max_chars_per_file=4000, max_total=24000)
 
         memories = state.get("reviewer_memories") or {}
         raw_mem = memories.get(role) or {"role": role}
         memory = ReviewerMemory.model_validate({"role": role, **raw_mem})
         round_no = int(state.get("review_round", 1) or 1)
         round_mode = str(state.get("review_round_mode") or "full")
-        diff_text = str(state.get("active_diff") or state.get("diff_text") or "")
+        diff_text = str(
+            (state.get("active_diff") or state.get("diff_text") or "")
+            if targeted_input is None else targeted_input.get("diff_text") or ""
+        )
 
         tools = build_role_toolbox(ctx, role, state, root)
         limits = tool_limits_for(policy, tier=tier_from_state(state))
 
+        spent: list[dict] = []
         try:
             output, costs, events = run_perspective_review(
                 ctx,
@@ -155,6 +185,8 @@ def make_reviewer_node(role: ReviewerRole):
                 tools=tools,
                 limits=limits,
                 tier=tier_from_state(state),
+                usage_sink=spent,
+                **({"targeted_input": targeted_input} if targeted_input is not None else {}),
             )
         except (AgentError, Exception) as exc:  # noqa: BLE001
             # 单个并行分支失败不拖垮其它 3 个分支；交由 synthesize_findings 统一判定降级/失败
@@ -164,11 +196,12 @@ def make_reviewer_node(role: ReviewerRole):
                 summary=f"unavailable: {exc}",
                 findings=[],
                 confidence=0.0,
+                coverage_status="incomplete",
             )
-            return {
-                "reviewer_outputs": {role: fallback.model_dump(mode="json")},
-                "agent_issues": [make_issue(role, "llm_error", str(exc))],
-            }
+            output, costs, events = fallback, spent, []
+            issues = [make_issue(role, "llm_error", str(exc))]
+        else:
+            issues = []
 
         new_fps = list(dict.fromkeys(
             list(memory.raised_fingerprints)
@@ -183,10 +216,20 @@ def make_reviewer_node(role: ReviewerRole):
             "notes": new_notes,
         })
 
-        update: dict[str, Any] = {
-            "reviewer_outputs": {role: output.model_dump(mode="json")},
-            "reviewer_memories": {role: updated_memory.model_dump(mode="json")},
+        serialized = output.model_dump(mode="json")
+        serialized["usage"] = {
+            "calls": len(costs),
+            **{name: (sum(item[name] for item in costs)
+                      if all(type(item.get(name)) is int for item in costs) else None)
+               for name in ("input_tokens", "output_tokens")},
         }
+        update: dict[str, Any] = {
+            "reviewer_outputs": {role: serialized},
+        }
+        if issues:
+            update["agent_issues"] = issues
+        else:
+            update["reviewer_memories"] = {role: updated_memory.model_dump(mode="json")}
         update.update(tool_update(events))
         update.update(parallel_cost_update(costs))
         return update
@@ -221,10 +264,17 @@ def synthesize_findings(state: ReviewState, ctx: Any) -> dict[str, Any]:
     repo_map = state.get("repo_map") or build_repo_map(root)
     repo_files = {item["path"] for item in repo_map.get("files", [])}
     outputs = dict(state.get("reviewer_outputs") or {})
+    targeted = state.get("reviewer_strategy") == "targeted"
+    plan = state.get("reviewer_plan") or {}
+    current_hash = safe_tree_hash(state)
+    deterministic_fresh = bool(current_hash and current_hash == (state.get("deterministic_report") or {}).get("tree_hash"))
+    statistics: dict[str, Any] = {}
+    coverage_hash = safe_tree_hash(state, exact=True) if targeted else current_hash
 
     # 汇总预算超限检查（并行分支不直接写标量 budget_exceeded）
     total_cost = sum(float(e.get("cost_cny", 0.0)) for e in (state.get("budget_events") or []))
-    if total_cost >= float(getattr(ctx.cfg, "budget_max_cny", 10.0)):
+    budget_exceeded = total_cost >= float(getattr(ctx.cfg, "budget_max_cny", 10.0))
+    if budget_exceeded and not targeted:
         return {
             "budget_exceeded": True,
             "error": "budget_exceeded",
@@ -237,7 +287,7 @@ def synthesize_findings(state: ReviewState, ctx: Any) -> dict[str, Any]:
         1 for role in REVIEWER_ROLES
         if str((outputs.get(role) or {}).get("summary", "")).startswith("unavailable:")
     )
-    if unavailable_count == len(REVIEWER_ROLES):
+    if not targeted and unavailable_count == len(REVIEWER_ROLES):
         return {
             "status": "failed",
             "error": "全部 4 个并行 Reviewer Agent 均不可用",
@@ -267,13 +317,17 @@ def synthesize_findings(state: ReviewState, ctx: Any) -> dict[str, Any]:
         round_no=round_no,
         allowed_source_files=allowed_sources,
         candidate_test_files=candidate_tests,
+        targeted=targeted,
+        deterministic_fresh=deterministic_fresh,
+        rules=((plan.get("inputs") or {}).get("review_architecture") or {}).get("rules"),
+        fix_patch=state.get("fix_patch") or "",
+        statistics=statistics,
     )
 
     blocking = [
         item for item in reconciled
         if item.get("lifecycle", "open") == "open" and item.get("blocking")
     ]
-    current_hash = safe_tree_hash(state)
     max_rounds = int(getattr(ctx.cfg, "max_review_rounds", 5) or 5)
     max_fixes = int(getattr(ctx.cfg, "max_fix_rounds", 5) or 5)
 
@@ -315,6 +369,65 @@ def synthesize_findings(state: ReviewState, ctx: Any) -> dict[str, Any]:
             "timestamp": now_iso(),
         }],
     }
+    if targeted:
+        selected = plan.get("selection") or {}
+        required = list(plan.get("required") or [])
+        completed = [
+            role for role in selected
+            if (outputs.get(role) or {}).get("coverage_status") == "complete"
+        ]
+        invalid_roles = statistics.pop("invalid_roles", [])
+        completed = [role for role in completed if role not in invalid_roles]
+        syntax_blocked = bool(plan.get("syntax_blocked"))
+        coverage_ready = (
+            bool(plan) and bool(coverage_hash)
+            and coverage_hash == (state.get("reviewer_coverage") or {}).get("tree_hash")
+            and deterministic_fresh and not budget_exceeded and not syntax_blocked
+            and set(required) <= set(completed)
+            and set(selected) <= set(completed)
+        )
+        update.update({
+            "reviewer_plan": {**plan, "inputs": {}, "known_findings": []},
+            "reviewer_full_review_done": bool(state.get("reviewer_full_review_done") or (
+                coverage_ready and required and state.get("review_round_mode") == "full"
+            )),
+            "reviewer_coverage": {
+                "tree_hash": coverage_hash, "status": "complete" if coverage_ready else "incomplete",
+                "completed": completed,
+            },
+        })
+        if budget_exceeded:
+            update.update(budget_exceeded=True, outcome=Outcome.infra_failed.value, error="budget_exceeded")
+        elif not coverage_ready and not syntax_blocked:
+            update.update(
+                outcome=Outcome.blocked_human.value,
+                error="当前候选树的 Reviewer 覆盖不足，需重新审查",
+            )
+        if not coverage_ready:
+            update["reviewed_tree_hash"] = ""
+    else:
+        selected = dict.fromkeys(REVIEWER_ROLES, "full")
+        required = []
+        completed = [role for role in selected if (outputs.get(role) or {}).get("coverage_status") == "complete"]
+        syntax_blocked = False
+        statistics.pop("invalid_roles", None)
+    roles = {
+        role: {
+            "status": "complete" if role in completed else "incomplete" if role in selected else "skipped",
+            "required": role in required,
+            "reason": selected.get(role) or (plan.get("skipped") or {}).get(role) or (
+                "syntax_blocked" if syntax_blocked else "not_applicable"
+            ),
+            **{key: ((outputs.get(role) or {}).get("usage") or {}).get(key, 0)
+               for key in ("calls", "input_tokens", "output_tokens")},
+        }
+        for role in REVIEWER_ROLES
+    }
+    update["reviewer_rounds"] = [{
+        "round": round_no, "mode": state.get("review_round_mode", "full"),
+        "tree_hash": coverage_hash, "strategy": "targeted" if targeted else "full", "roles": roles,
+        "checked_rules": plan.get("checked_rules") or [], **statistics,
+    }]
     if resolved_mem_updates:
         update["reviewer_memories"] = resolved_mem_updates
     emit_event(ctx, job_id, "synthesized", {

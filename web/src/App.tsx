@@ -122,7 +122,7 @@ export default function App() {
             <DashboardPage repo={repo} onPickRepo={() => setPickerOpen(true)} />
           ) : null}
           {route.name === "jobs" ? <JobsPage repo={repo} /> : null}
-          {route.name === "job" ? <JobDetailPage jobId={route.id} /> : null}
+          {route.name === "job" ? <JobDetailPage jobId={route.id} key={route.id} /> : null}
           {route.name === "watchers" ? <WatchersPage repo={repo} /> : null}
           {route.name === "settings" ? <SettingsPage /> : null}
         </main>

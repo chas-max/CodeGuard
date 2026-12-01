@@ -1,6 +1,7 @@
 """多视角审查结果规则综合引擎：Grounding 硬校验、跨视角融合去重、短期记忆指纹与 FixDirective 生成。"""
 from __future__ import annotations
 
+import ast
 import hashlib
 import re
 from pathlib import Path
@@ -15,6 +16,7 @@ from ..models import (
     stable_content_hash,
     validate_repo_path,
 )
+from .diff import added_lines, read_text
 from .findings import SEVERITY_RANK, apply_nit_cap, reconcile
 from .repo_map import is_test_path
 
@@ -108,7 +110,8 @@ def normalize_finding_dict(raw: dict[str, Any], *, role: str = "") -> dict[str, 
     evidence = str(data.get("evidence") or "").strip()[:2000]
     suggestion = str(data.get("suggestion") or data.get("recommendation") or "").strip()[:1000]
     try:
-        confidence = max(0.0, min(1.0, float(data.get("confidence", 0.8) or 0.8)))
+        raw_confidence = data.get("confidence")
+        confidence = max(0.0, min(1.0, float(0.8 if raw_confidence is None else raw_confidence)))
     except (TypeError, ValueError):
         confidence = 0.8
 
@@ -167,7 +170,31 @@ def normalize_finding_dict(raw: dict[str, Any], *, role: str = "") -> dict[str, 
         "group": str(data.get("group") or role or ""),
         "confidence": round(confidence, 3),
         "reported_by": reported_by,
+        "root_cause": _normalize_root(data.get("root_cause")),
+        "rule_ref": data.get("rule_ref") if isinstance(data.get("rule_ref"), dict) else None,
+        "regression_tests": [
+            row for row in (data["regression_tests"] if isinstance(data.get("regression_tests"), list) else [])
+            if isinstance(row, dict)
+        ],
     }
+
+
+def _normalize_root(raw: object) -> dict[str, str] | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        path = validate_repo_path(str(raw.get("path") or ""))
+    except ValueError:
+        return None
+    parts = {field: " ".join(str(raw.get(field) or "").casefold().split())[:160]
+             for field in ("symbol", "key", "action")}
+    if not path or not all(parts.values()):
+        return None
+    operation = " ".join(str(raw.get("operation") or "").split())[:200]
+    repair_target = str(raw.get("repair_target") or "").strip()[:100]
+    if operation and re.fullmatch(r"[a-zA-Z_][\w.]*", repair_target):
+        parts.update(operation=operation, repair_target=repair_target)
+    return {"path": path, **parts}
 
 
 def finding_fingerprint(finding: dict[str, Any]) -> str:
@@ -264,7 +291,10 @@ def _same_issue(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return tok_sim >= 0.50 or overlap_coef >= 0.65
 
 
-def _merge_two(primary: dict[str, Any], secondary: dict[str, Any], *, keep_primary_core: bool) -> dict[str, Any]:
+def _merge_two(
+    primary: dict[str, Any], secondary: dict[str, Any], *, keep_primary_core: bool,
+    corroboration_bonus: bool = True,
+) -> dict[str, Any]:
     winner = dict(primary if keep_primary_core else (
         primary if SEVERITY_RANK.get(primary["severity"], 0) >= SEVERITY_RANK.get(secondary["severity"], 0)
         else secondary
@@ -292,10 +322,208 @@ def _merge_two(primary: dict[str, Any], secondary: dict[str, Any], *, keep_prima
     winner["suggestion"] = "；".join(sug_parts)[:1000]
     winner["reported_by"] = reporters
     base_conf = max(float(primary.get("confidence", 0.8)), float(secondary.get("confidence", 0.8)))
-    winner["confidence"] = round(min(1.0, base_conf + 0.08 * max(0, len(reporters) - 1)), 3)
+    bonus = 0.08 * max(0, len(reporters) - 1) if corroboration_bonus else 0.0
+    winner["confidence"] = round(min(1.0, base_conf + bonus), 3)
+    if not corroboration_bonus:
+        winner["id"] = primary["id"]
+        winner["group"] = primary["group"]
+        winner["root_cause"] = primary.get("root_cause") or secondary.get("root_cause")
+        winner["rule_ref"] = primary.get("rule_ref") or secondary.get("rule_ref")
+        winner["regression_tests"] = [
+            *primary.get("regression_tests", []),
+            *(row for row in secondary.get("regression_tests", []) if row not in primary.get("regression_tests", [])),
+        ]
     if not winner.get("line") and other.get("line"):
         winner["line"] = other["line"]
     return winner
+
+
+def _same_targeted_issue(a: dict, b: dict) -> bool:
+    root_a, root_b = a.get("root_cause"), b.get("root_cause")
+    if root_a and root_b:
+        if root_a.get("operation") and root_b.get("operation"):
+            return all(root_a.get(key) == root_b.get(key) for key in (
+                "path", "symbol", "operation", "repair_target",
+            ))
+        if all(root_a.get(key) == root_b.get(key) for key in ("path", "symbol", "key", "action")):
+            return True
+        return False
+    if not _same_issue(a, b):
+        return False
+    if a.get("rule_id") == "SYN-001":
+        return b.get("category") == "syntax"
+    return bool(a.get("message") == b.get("message") or (
+        a.get("suggestion") and a["suggestion"] == b.get("suggestion")
+    ))
+
+
+def _source_lines(root: Path | None, path: str) -> list[str]:
+    if root is None:
+        return []
+    try:
+        target = (root / path).resolve()
+        if target.is_relative_to(root.resolve()) and target.stat().st_size <= 262_144:
+            return read_text(target).splitlines()
+    except OSError:
+        pass
+    return []
+
+
+def _ground_operation(anchor: dict[str, str], root: Path | None, record: dict) -> None:
+    operation = anchor.get("operation")
+    delegate = re.search(r"\b(?:delegate to|reuse)\s+([a-z_]\w*)", anchor["action"])
+    lines = _source_lines(root, anchor["path"])
+    if operation and sum(" ".join(line.split()) == operation for line in lines) != 1:
+        anchor.pop("operation")
+        anchor.pop("repair_target")
+    if not anchor["path"].endswith(".py") or not lines:
+        return
+    evidence = " ".join(str(record.get(field) or "")[:2000] for field in ("message", "evidence", "suggestion"))
+    equivalent = _quoted_operation(lines, evidence)
+    if equivalent is None and delegate:
+        equivalent = _delegation_operation(lines, anchor["symbol"], delegate[1])
+    if equivalent:
+        anchor["operation"], anchor["repair_target"] = equivalent
+
+
+def _quoted_operation(lines: list[str], evidence: str) -> tuple[str, str] | None:
+    snippets = list(dict.fromkeys(re.findall(r"`([^`\n]+)`|'([^'\n]+)'", evidence)))
+    code = [a or b for a, b in snippets if len(a or b) <= 200][:24]
+    source = [" ".join(line.split()) for line in lines]
+    possible = {
+        (old, wrapper) for old in code if source.count(old) == 1
+        for new in code if new != old and (wrapper := _wrapped_value(old, new))
+    }
+    return next(iter(possible)) if len(possible) == 1 else None
+
+
+def _wrapped_value(old: str, new: str) -> str | None:
+    """Find a one-argument wrapper added to an otherwise identical statement."""
+    try:
+        before, after = ast.parse(old).body[0], ast.parse(new).body[0]
+    except (SyntaxError, IndexError, ValueError, RecursionError):
+        return None
+    call = getattr(after, "value", None)
+    value = getattr(before, "value", None)
+    if (
+        value is None or not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+        or len(call.args) != 1 or call.keywords or ast.dump(value) != ast.dump(call.args[0])
+    ):
+        return None
+    after.value = value
+    return call.func.id if ast.dump(before) == ast.dump(after) else None
+
+
+def _delegation_operation(lines: list[str], symbol: str, delegate: str) -> tuple[str, str] | None:
+    """Identify delegation equivalent to wrapping one existing value in a validation call."""
+    try:
+        module = ast.parse("\n".join(lines))
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+    current, existing = functions.get(symbol), functions.get(delegate)
+    if (
+        current is None or existing is None or current.decorator_list or existing.decorator_list
+        or ast.dump(current.args) != ast.dump(existing.args)
+    ):
+        return None
+
+    def body(node: ast.FunctionDef) -> list[str]:
+        statements = node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
+        return ast.unparse(ast.Module(body=statements, type_ignores=[])).splitlines()
+
+    original, replacement = body(current), body(existing)
+    if len(original) != len(replacement):
+        return None
+    changes = [(a.strip(), b.strip()) for a, b in zip(original, replacement) if a != b]
+    if len(changes) != 1:
+        return None
+    old, new = changes[0]
+    wrapper = _wrapped_value(old, new)
+    if wrapper in functions and sum(line.strip() == old for line in lines) == 1:
+        return old, wrapper
+    return None
+
+
+def _rule_citation(record: dict, path: str, rules: dict) -> dict | None:
+    reference = record.get("rule_ref")
+    if isinstance(reference, dict):
+        doc, number = reference.get("path"), reference.get("line")
+        if not isinstance(doc, str) or type(number) is not int:
+            return None
+        rule = rules.get((doc, number))
+        matches = [rule] if rule and path in rule.get("applies_to", []) else []
+    elif reference is None:
+        evidence = " ".join(str(record.get(field) or "")[:2000] for field in ("message", "evidence"))
+        matches = [
+            rule for (doc, number), rule in rules.items()
+            if path in rule.get("applies_to", [])
+            and re.search(rf"(?<![\w./-]){re.escape(doc)}:\s*{number}(?!\d)", evidence)
+        ]
+    else:
+        matches = []
+    if len(matches) != 1:
+        return None
+    return {field: matches[0][field] for field in ("path", "line", "text")}
+
+
+def _apply_finding_updates(
+    outputs: dict[str, dict], items: list[dict], previous: list[dict],
+    root: Path | None, repo_files: set[str], changed_lines: dict[str, set[int]],
+    rules: dict, invalid_roles: set[str],
+) -> set[str]:
+    by_id = {row["id"]: row for row in items if row.get("id")}
+    old_ids = {row.get("id") for row in previous if row.get("lifecycle", "open") == "open"}
+    resolved = set()
+    for role, output in outputs.items():
+        for update in output.get("finding_updates") or []:
+            if not isinstance(update, dict):
+                continue
+            target = by_id.get(str(update.get("finding_id") or ""))
+            anchor = _normalize_root(update.get("root_cause"))
+            if target is None and anchor:
+                _ground_operation(anchor, root, update)
+                target = next(
+                    (row for row in items if row.get("root_cause")
+                     and _same_targeted_issue(row, {"root_cause": anchor})),
+                    None,
+                )
+            if target is None:
+                continue
+            evidence = str(update.get("evidence") or "").strip()[:1000]
+            location = normalize_finding_dict({**update, "message": evidence})
+            path, line = location["path"], location["line"]
+            if not path or not ground_finding(location, root=root, repo_files=repo_files)[0]:
+                continue
+            kind = update.get("kind")
+            if role == "review_architecture":
+                citation = _rule_citation(update, path, rules)
+                if not citation:
+                    invalid_roles.add(role)
+                    continue
+                if kind == "evidence" and not target.get("rule_ref"):
+                    target["rule_ref"] = citation
+            if kind == "resolved":
+                lines = _source_lines(root, path)
+                if (
+                    target["id"] in old_ids and target.get("source") == "semantic"
+                    and target.get("group") == role and output.get("coverage_status") == "complete"
+                    and path == target.get("path") and abs(line - target["line"]) <= 8
+                    and line in changed_lines.get(path, ()) and 0 < line <= len(lines)
+                    and evidence in lines[line - 1]
+                ):
+                    resolved.add(target["id"])
+                continue
+            if kind == "regression_test" and role == "review_tests" and is_test_path(path):
+                entry = {"path": path, "line": line, "evidence": evidence}
+                if entry not in target.setdefault("regression_tests", []):
+                    target["regression_tests"].append(entry)
+            elif kind == "evidence" and evidence not in str(target.get("evidence") or ""):
+                target["evidence"] = " | ".join(filter(None, [target.get("evidence"), evidence]))[:2000]
+            else:
+                continue
+            target["reported_by"] = list(dict.fromkeys([*target.get("reported_by", []), role]))
+    return resolved
 
 
 def synthesize_reviewer_outputs(
@@ -310,20 +538,54 @@ def synthesize_reviewer_outputs(
     round_no: int = 1,
     allowed_source_files: list[str],
     candidate_test_files: list[str] | None = None,
+    targeted: bool = False,
+    deterministic_fresh: bool = True,
+    rules: list[dict] | None = None,
+    fix_patch: str = "",
+    statistics: dict | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], FixDirective, list[str]]:
     """对 4 个并行 Reviewer 输出执行 Grounding、跨视角去重、确定性规则合并并生成 FixDirective。"""
     notes: list[str] = []
     det_items = [normalize_finding_dict(item) for item in deterministic_findings]
     sem_items: list[dict[str, Any]] = []
+    rule_lookup = {(row["path"], row["line"]): row for row in rules or []}
+    same_issue = _same_targeted_issue if targeted else _same_issue
+    duplicates = redundant = 0
+    invalid_roles: set[str] = set()
 
     for role in sorted(reviewer_outputs):
         out = reviewer_outputs.get(role) or {}
         for raw in out.get("findings") or []:
             if not isinstance(raw, dict):
                 continue
+            if targeted:
+                raw = {**raw, "source": "semantic", "group": role, "lifecycle": "open",
+                       "reported_by": [role], "regression_tests": []}
+                if raw.get("category") == "style":
+                    continue
+                if role == "review_architecture":
+                    citation = _rule_citation(raw, normalize_finding_dict(raw)["path"], rule_lookup)
+                    if not citation:
+                        invalid_roles.add(role)
+                        notes.append("项目规范发现缺少有效的 base 规则引用")
+                        continue
+                    raw["rule_ref"] = citation
+                else:
+                    raw["rule_ref"] = None
             item = normalize_finding_dict(raw, role=role)
+            if targeted and item["root_cause"]:
+                anchor = item["root_cause"]
+                _ground_operation(anchor, root, item)
+                fields = ("operation", "repair_target") if anchor.get("operation") else ("key", "action")
+                core_anchor = (anchor[k] for k in ("path", "symbol", *fields))
+                item["id"] = stable_content_hash("review-root", *core_anchor)[:16]
+                if role == "review_tests" and is_test_path(item["path"]) and anchor["path"] != item["path"]:
+                    item["regression_tests"] = [
+                        {field: item[field] for field in ("path", "line", "evidence")},
+                    ]
             ok, reason = ground_finding(item, root=root, repo_files=repo_files)
             if not ok:
+                invalid_roles.add(role)
                 notes.append(f"{role} 丢弃未 grounding 问题: {reason}")
                 continue
             if item["confidence"] < block_threshold and item["blocking"]:
@@ -336,6 +598,7 @@ def synthesize_reviewer_outputs(
             try:
                 validated = Finding.model_validate(item).model_dump(mode="json")
             except Exception as exc:  # noqa: BLE001
+                invalid_roles.add(role)
                 notes.append(f"{role} finding schema 校验失败已跳过: {exc}")
                 continue
             sem_items.append(validated)
@@ -346,24 +609,60 @@ def synthesize_reviewer_outputs(
     for item in sem_items:
         matched_det = False
         for idx, det in enumerate(merged_det):
-            if _same_issue(det, item):
-                merged_det[idx] = _merge_two(det, item, keep_primary_core=True)
+            if same_issue(det, item):
+                duplicates += 1
+                redundant += int(item.get("evidence") in (det.get("evidence"), ""))
+                merged_det[idx] = _merge_two(det, item, keep_primary_core=True, corroboration_bonus=not targeted)
                 matched_det = True
                 break
         if matched_det:
             continue
         merged_sem = False
         for idx, existing in enumerate(unique_sem):
-            if _same_issue(existing, item):
-                unique_sem[idx] = _merge_two(existing, item, keep_primary_core=False)
+            if same_issue(existing, item):
+                duplicates += 1
+                redundant += int(item.get("evidence") in (existing.get("evidence"), ""))
+                unique_sem[idx] = _merge_two(existing, item, keep_primary_core=False, corroboration_bonus=not targeted)
                 merged_sem = True
                 break
         if not merged_sem:
             unique_sem.append(item)
 
     combined = merged_det + unique_sem
+    carried = []
+    if targeted:
+        for raw in previous_findings:
+            old = normalize_finding_dict(raw)
+            if old.get("lifecycle") != "open":
+                continue
+            match = next((idx for idx, item in enumerate(combined)
+                          if old["id"] == item["id"] or same_issue(old, item)), None)
+            if match is not None:
+                fresh = combined[match]
+                if old.get("source") == fresh.get("source") == "semantic":
+                    combined[match] = _merge_two(old, fresh, keep_primary_core=True, corroboration_bonus=False)
+                else:
+                    combined[match] = {**fresh, "id": old["id"], "group": old["group"] or fresh["group"],
+                                       "regression_tests": old["regression_tests"]}
+            elif old.get("source") == "semantic" or not deterministic_fresh:
+                carried.append(old)
+        resolved = _apply_finding_updates(
+            reviewer_outputs, combined + carried, previous_findings, root, repo_files,
+            added_lines(fix_patch), rule_lookup, invalid_roles,
+        )
+        carried = [row for row in carried if row["id"] not in resolved]
     capped = apply_nit_cap(combined, max_nits)
-    reconciled, newly_resolved = reconcile(previous_findings, capped)
+    if targeted:
+        old_ids = {row.get("id") for row in previous_findings if row.get("lifecycle", "open") == "open"}
+        capped_ids = {row["id"] for row in capped}
+        # The nit cap cannot resolve issues that remain open from a prior round.
+        capped.extend(row for row in combined if row["id"] in old_ids - capped_ids)
+    reconciled, newly_resolved = reconcile(previous_findings, capped + carried)
+    if statistics is not None:
+        statistics.update(
+            unique_roots=sum(row.get("lifecycle", "open") == "open" for row in reconciled),
+            duplicates=duplicates, redundant=redundant, invalid_roles=sorted(invalid_roles),
+        )
 
     open_blockers = [
         item for item in reconciled
@@ -382,7 +681,8 @@ def synthesize_reviewer_outputs(
             non_fixable.append(tagged)
             continue
         if (
-            "review_tests" in reporters
+            item.get("regression_tests")
+            or "review_tests" in reporters
             or item.get("category") == "tests"
             or (path and is_test_path(path))
         ):
@@ -393,6 +693,10 @@ def synthesize_reviewer_outputs(
     allowed_tests: list[str] = []
     if test_addition_requested:
         for item in fixable:
+            for row in item.get("regression_tests") or []:
+                target = row.get("path", "")
+                if target in (candidate_test_files or []) and target not in allowed_tests:
+                    allowed_tests.append(target)
             p = str(item.get("path") or "")
             if p and is_test_path(p) and p not in allowed_tests:
                 allowed_tests.append(p)
@@ -412,6 +716,12 @@ def synthesize_reviewer_outputs(
         f"{str(item.get('message') or '')[:160]}"
         for item in fixable
     ]
+    if targeted:
+        acceptance.extend(
+            f"回归验收 {item['directive_item_id']} ({row['path']}): {row['evidence']}"
+            for item in fixable for row in item.get("regression_tests") or []
+            if row["path"] in allowed_tests
+        )
     if allowed_tests:
         acceptance.append("允许向授权测试文件新增用例，但严禁删除或削弱任何已有测试函数与断言。")
 

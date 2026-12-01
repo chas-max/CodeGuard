@@ -60,7 +60,7 @@ NODE_LABELS = {
 NODE_DESCRIPTIONS = {
     "prepare_context": "并行搭建 RepoMap、base 分支策略、文件分区与静态/规则扫描",
     "pr_reader": "结构化解析 PR 意图与改动类型，结合下限确定性单调分级",
-    "dispatch_reviewers": "分发 4 个并行审查视角并注入各自独立短期记忆",
+    "dispatch_reviewers": "按审查策略选择并行角色并传递所需证据",
     "review_logic": "审查逻辑错误、状态流转与边界处理",
     "review_security": "审查安全规范、鉴权漏洞与静态漏检",
     "review_architecture": "审查项目规范、模块职责与架构设计",
@@ -134,17 +134,19 @@ def node_summary(node: str, values: dict) -> str:
         repro = f" · 复现={iv.get('status')}" if iv else ""
         return f"level={lvl} · profile={v.get('profile', '-')}{repro}"
     if node == "dispatch_reviewers":
-        return f"第 {int(v.get('review_round', 0)) + 1} 轮 · {v.get('review_round_mode', 'full')}"
+        return f"第 {int(v.get('review_round') or 1)} 轮 · {v.get('review_round_mode', 'full')}"
     if node in ("review_logic", "review_security", "review_architecture", "review_tests"):
         out = (v.get("reviewer_outputs") or {}).get(node) or {}
         issues = _count(out.get("findings"))
         flag = "需修改" if out.get("needs_modification") else "通过"
+        if out.get("coverage_status") == "incomplete":
+            flag = "覆盖不足"
         return f"{flag} · issues={issues} · {out.get('summary', '')}"[:120]
     if node == "synthesize_findings":
         findings = v.get("findings") or []
-        blocking = sum(1 for item in findings if item.get("blocking"))
+        blocking = sum(1 for item in findings if item.get("blocking") and item.get("lifecycle", "open") == "open")
         directive = v.get("fix_directive") or {}
-        need = "需修复" if directive.get("needs_modification") else "干净"
+        need = "需修复" if directive.get("needs_modification") else "有阻塞" if blocking else "无阻塞"
         return f"{need} · findings {len(findings)} · blocking {blocking}"
     if node == "coder_agent":
         files = v.get("fix_files") or []

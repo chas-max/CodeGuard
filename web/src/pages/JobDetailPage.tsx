@@ -1,15 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { formatClock, formatDuration, relativeTime, useAsync, useJobStream } from "../hooks";
 import { navigate } from "../router";
-import type { JobSummary, StreamEvent, TraceStep } from "../types";
+import type { JobEvent, JobSummary, StreamEvent, TraceStep } from "../types";
 import { FlowStrip } from "../components/FlowStrip";
 import { HitlPanel } from "../components/HitlPanel";
 import { NodeResult } from "../components/NodeResult";
 import { TraceTimeline } from "../components/TraceTimeline";
 import { EventStream } from "../components/EventStream";
+import { JobEvents } from "../components/JobEvents";
+import { ReviewerDiagnostics, targetedReviewerLabel } from "../components/ReviewerDiagnostics";
 import { Alert, Empty, JsonBlock, OutcomePill, Pill, Spinner, StatusPill } from "../components/ui";
 import { ExternalIcon, RefreshIcon } from "../components/icons";
+
+const WorkflowGraph = lazy(() => import("../components/WorkflowGraph"));
 
 const NODE_LABELS: Record<string, string> = {
   prepare_context: "前置准备",
@@ -38,28 +42,64 @@ const NODE_LABELS: Record<string, string> = {
   finalize: "收尾",
 };
 
+const TARGETED_NODE_LABELS = { review_architecture: targetedReviewerLabel("review_architecture") };
+
 export function JobDetailPage({ jobId }: { jobId: string }) {
   const [selected, setSelected] = useState("");
+  const [logNode, setLogNode] = useState("");
+  const [runId, setRunId] = useState("");
+  const lastWorkflowFetch = useRef(0);
   const [tab, setTab] = useState<"result" | "raw">("result");
   const [events, setEvents] = useState<StreamEvent[]>([]);
   const lastFetch = useRef(0);
 
   const snapshot = useAsync(() => api.snapshot(jobId), [jobId]);
   const trace = useAsync(() => api.trace(jobId), [jobId]);
+  const workflow = useAsync(() => api.workflow(jobId), [jobId]);
   const jobs = useAsync(() => api.jobs(), []);
 
-  const values = snapshot.data?.snapshot.values;
+  const job: JobSummary | undefined = (jobs.data?.jobs || []).find((item) => item.job_id === jobId);
+  const snapshotValues = snapshot.data?.snapshot.values;
+  const values = snapshotValues && Object.keys(snapshotValues).length ? snapshotValues : undefined;
+  const targetedReview = values?.reviewer_strategy === "targeted";
+  const labels = targetedReview ? { ...NODE_LABELS, ...TARGETED_NODE_LABELS } : NODE_LABELS;
   const done = Boolean(snapshot.data?.snapshot.done);
   const interrupt = snapshot.data?.snapshot.interrupt;
   const steps: TraceStep[] = trace.data?.steps || [];
-  const running = Boolean(values) && !done;
+  const runs = workflow.data?.runs || [];
+  const latestRun = runs[runs.length - 1];
+  const recorded = Boolean(latestRun && workflow.data);
+  const closed = latestRun?.status === "failed" || latestRun?.status === "incomplete" || latestRun?.status === "completed";
+  const queued = !values && job?.status === "queued" && !closed;
+  const running = queued || (Boolean(values) && !done && !closed) || latestRun?.status === "running";
+  const watchJob = running || Boolean(interrupt);
+  const pendingTrace = workflow.data?.runs.some((run) => run.trace_status === "pending");
+
+  const selectNode = (node: string) => {
+    setSelected(node);
+    setLogNode(node);
+  };
+  const selectRun = (id: string) => {
+    setRunId(id);
+    setLogNode("");
+  };
+  const onActivity = (event: JobEvent) => {
+    const now = Date.now();
+    if (event.kind.startsWith("run_")) {
+      reloadAll();
+    } else if (now - lastWorkflowFetch.current >= 400) {
+      lastWorkflowFetch.current = now;
+      workflow.reload();
+    }
+  };
 
   const reloadAll = () => {
     snapshot.reload();
     trace.reload();
+    workflow.reload();
   };
 
-  useJobStream(jobId, Boolean(snapshot.data) && !done, (event) => {
+  useJobStream(jobId, Boolean(snapshot.data) && (!done || queued), (event) => {
     setEvents((prev) => [event, ...prev].slice(0, 150));
     const terminal = [
       "prepare_done", "pr_reader_done", "synthesize_done", "coder_done",
@@ -76,18 +116,27 @@ export function JobDetailPage({ jobId }: { jobId: string }) {
 
   // SSE 断线兜底：运行中的任务每 6s 主动同步一次。
   useEffect(() => {
-    if (!running) return;
+    if (!watchJob) return;
     const timer = window.setInterval(reloadAll, 6000);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [running, jobId]);
+  }, [watchJob, jobId]);
+
+  useEffect(() => {
+    if (!pendingTrace) return;
+    const timer = window.setInterval(workflow.reload, 2000);
+    return () => window.clearInterval(timer);
+  }, [pendingTrace, workflow.reload]);
 
   useEffect(() => {
     if (selected || !steps.length) return;
     setSelected(steps[steps.length - 1].node);
   }, [steps, selected]);
 
-  const job: JobSummary | undefined = (jobs.data?.jobs || []).find((item) => item.job_id === jobId);
+  const shownRun = workflow.data?.runs.find((run) => run.run_id === runId) || latestRun;
+  const graphNodes = (shownRun && workflow.data?.graphs[shownRun.version]?.nodes) || [];
+  const journalNodes = graphNodes.map(({ id }) => id).filter((id) => !id.startsWith("__"));
+  const streamJournal = !closed && watchJob;
   const currentStep = steps.filter((step) => step.node === selected).slice(-1)[0];
   const headline = values
     ? `${values.repo || job?.repo || ""}#${values.pr_number || job?.pr_number || ""}`
@@ -99,11 +148,11 @@ export function JobDetailPage({ jobId }: { jobId: string }) {
     return <div className="card"><div className="card-body" style={{ padding: 40, textAlign: "center" }}><Spinner label="加载任务快照" /></div></div>;
   }
 
-  if (snapshot.error || trace.error) {
+  if (snapshot.error && !snapshot.data) {
     return (
       <div className="section">
         <button type="button" className="btn btn-sm btn-ghost" onClick={() => navigate("/jobs")}>← 返回任务列表</button>
-        <Alert tone="error">{snapshot.error || trace.error}</Alert>
+        <Alert tone="error">{snapshot.error}</Alert>
       </div>
     );
   }
@@ -130,7 +179,7 @@ export function JobDetailPage({ jobId }: { jobId: string }) {
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           {job ? (job.outcome ? <OutcomePill outcome={job.outcome} /> : <StatusPill status={job.status} />) : null}
           {values?.risk_tier?.tier ? <Pill tone={values.risk_tier.tier === "T2" ? "danger" : "warn"}>{values.risk_tier.tier}</Pill> : null}
-          {!done ? <Pill tone="info" dot>实时追踪中</Pill> : null}
+          {running && !interrupt ? <Pill tone="info" dot>实时追踪中</Pill> : null}
           {values?.repo && values?.pr_number ? (
             <a
               className="btn btn-sm"
@@ -147,26 +196,34 @@ export function JobDetailPage({ jobId }: { jobId: string }) {
         </div>
       </div>
 
+      {recorded && workflow.data ? (
+        <Suspense fallback={<div className="card workflow-placeholder"><Spinner label="加载工作流" /></div>}>
+          <WorkflowGraph view={workflow.data} runId={runId} setRunId={selectRun}
+            labels={labels} selected={selected} onSelect={selectNode} />
+        </Suspense>
+      ) : null}
+
       {!values ? (
         <div className="card">
           <Empty
-            title="没有可用的检查点"
+            title={queued ? "任务已入队，等待第一个检查点" : "没有可用的检查点"}
             hint={job ? `该任务只有报告记录：${job.progress?.status_text || "—"}` : "任务可能已失效或 job_id 不存在"}
           />
         </div>
       ) : (
         <>
-          <FlowStrip
+          {!recorded ? <FlowStrip
             steps={steps}
             current={trace.data?.current || ""}
             interrupt={Boolean(interrupt)}
             done={done}
             failed={done && !values.outcome}
+            targetedReview={targetedReview}
             selected={selected}
-            onSelect={(node) => setSelected(node)}
-          />
+            onSelect={selectNode}
+          /> : null}
 
-          {!done && !interrupt ? (
+          {running && !interrupt ? (
             <div className="card" style={{ padding: "10px 14px", display: "flex", alignItems: "center", gap: 12 }}>
               <Spinner />
               <span style={{ fontSize: 13 }}>{snapshot.data?.snapshot.progress.status_text || "执行中"}</span>
@@ -187,9 +244,12 @@ export function JobDetailPage({ jobId }: { jobId: string }) {
               onSubmitted={() => {
                 snapshot.reload();
                 trace.reload();
+                workflow.reload();
               }}
             />
           ) : null}
+
+          <ReviewerDiagnostics rounds={values.reviewer_rounds} />
 
           <div className="grid detail">
             <div className="section" style={{ gap: 12 }}>
@@ -204,27 +264,28 @@ export function JobDetailPage({ jobId }: { jobId: string }) {
                   <TraceTimeline
                     steps={steps}
                     selected={selected}
-                    onSelect={setSelected}
+                    onSelect={selectNode}
                     interrupt={Boolean(interrupt)}
                     failed={done && !values.outcome}
+                    labelOverrides={targetedReview ? TARGETED_NODE_LABELS : undefined}
                   />
                 </div>
               </div>
 
-              <div className="card">
+              {workflow.error && !recorded ? <div className="card">
                 <div className="card-head">
                   <h2>实时事件</h2>
                   <span className="spacer" />
                   <span className="sub">SSE</span>
                 </div>
                 <EventStream events={events} />
-              </div>
+              </div> : null}
             </div>
 
             <div className="card detail-panel">
               <div className="card-head">
                 <div className="detail-head">
-                  <h2>{NODE_LABELS[selected] || selected || "节点结果"}</h2>
+                  <h2>{labels[selected] || selected || "节点结果"}</h2>
                   {currentStep ? (
                     <>
                       <span className="desc">{currentStep.description}</span>
@@ -263,6 +324,8 @@ export function JobDetailPage({ jobId }: { jobId: string }) {
           </div>
         </>
       )}
+      <JobEvents jobId={jobId} node={journalNodes.includes(logNode) ? logNode : ""} onNode={setLogNode}
+        labels={labels} live={streamJournal} runId={runId} nodes={journalNodes} onActivity={onActivity} />
     </div>
   );
 }
@@ -279,7 +342,7 @@ function pickNodeState(node: string, values: Record<string, any>): Record<string
       "pr_brief", "importance_level", "risk_tier", "claim",
       "issue_verification", "repro_tests", "reviewer_memories",
     ],
-    dispatch_reviewers: ["review_round", "review_round_mode", "reviewer_memories"],
+    dispatch_reviewers: ["review_round", "review_round_mode", "reviewer_strategy", "reviewer_rounds", "reviewer_memories"],
     review_logic: ["reviewer_outputs", "reviewer_memories"],
     review_security: ["reviewer_outputs", "reviewer_memories"],
     review_architecture: ["reviewer_outputs", "reviewer_memories"],

@@ -36,7 +36,7 @@ class _ScriptedLLM:
         self.prompts: list[str] = []
 
     def invoke(self, messages):
-        prompt = messages[0].content
+        prompt = "\n\n".join(str(getattr(m, "content", m)) for m in messages)
         self.prompts.append(prompt)
         idx = len(self.prompts) - 1
         return FakeResponse(self._handler(idx, prompt))

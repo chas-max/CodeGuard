@@ -6,7 +6,7 @@ from typing import Any
 from ..github.merge import valid_approvals
 from ..models import Outcome, SandboxStatus
 from ..state import ReviewState
-from ._helpers import safe_tree_hash
+from ._helpers import reviewer_coverage_ok, safe_tree_hash
 
 _FIN = "persist_memory_and_finalize"
 
@@ -104,7 +104,7 @@ def route_after_verify_gate(state: ReviewState, ctx: Any) -> str:
     if (
         state.get("candidate") == "fix"
         and cur_rev < max_rev
-        and (not reviewed_hash or reviewed_hash != current_hash)
+        and (not reviewed_hash or reviewed_hash != current_hash or not reviewer_coverage_ok(state))
     ):
         return "dispatch_reviewers"
     return "summary_and_submit"
